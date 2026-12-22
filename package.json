@@ -1,0 +1,1 @@
+{"description":"Quorum — Distributed Systems Chaos Lab (frontend, separate deployable unit)","name":"quorum-frontend","private":true,"scripts":{"build":"node scripts/build.mjs","dev":"node scripts/serve.mjs","preview":"node scripts/serve.mjs dist"},"type":"module","version":"1.0.0"}

@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Quorum — Distributed Systems Chaos Lab</title>
+<meta name="description" content="5 servers, one system. Kill the leader, cut the network, and watch Raft consensus keep data safe.">
+<link rel="stylesheet" href="src/styles.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">Q</div>
+    <div class="brand-text">
+      <h1>QUORUM</h1>
+      <p>Distributed Systems Chaos Lab · 5 servers, ek system</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <div class="leader-badge" id="leaderBadge" role="status">Leader: —</div>
+    <div class="status connecting" id="connStatus" role="status">
+      <span class="dot" aria-hidden="true"></span>
+      <span id="connText">Backend se jud raha hai…</span>
+    </div>
+  </div>
+</header>
+
+<div class="offline-banner" id="offlineBanner" role="alert" hidden>
+  <strong>Backend offline hai, sir.</strong>
+  <span id="offlineText">Pehle backend chalao, phir ye page khud jud jayega — refresh ki zaroorat nahi.</span>
+</div>
+
+<!-- Guided demo -->
+<section class="demo-panel" id="demoPanel" aria-labelledby="demoHeading">
+  <div class="demo-main">
+    <div class="demo-kicker">
+      <span class="demo-tag">Guided demo</span>
+      <span class="demo-progress" id="demoProgress" aria-hidden="true"></span>
+    </div>
+    <h2 id="demoHeading">Poori kahani, step by step — live backend par</h2>
+    <p class="demo-body" id="demoBody">
+      Sir, ye demo koi recording nahi hai. Har step asli cluster par hoga: leader election,
+      data write, leader ki maut, network partition, minority ka rejection, aur phir heal.
+      Har step se pehle plain language mein samjhaunga ki kya hone wala hai, aur step ke baad
+      bataunga ki asal mein kya hua. Aap bas <strong>Next</strong> dabate jao aur stage par dekho.
+    </p>
+    <div class="demo-status" id="demoStatus" role="status" aria-live="polite"></div>
+  </div>
+  <div class="demo-controls">
+    <button id="demoStartBtn" class="btn primary big">▶ Guided demo chalao</button>
+    <button id="demoActionBtn" class="btn primary big" hidden>Ye step chalao →</button>
+    <button id="demoRetryBtn" class="btn big" hidden>↺ Step dobara try karo</button>
+    <button id="demoExitBtn" class="btn ghost big" hidden>Demo band karo</button>
+    <a class="demo-jump" href="#stageCard">Stage dekho ↓</a>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="stage-card" id="stageCard">
+    <div class="stage-head">
+      <div>
+        <h2>Live Cluster</h2>
+        <p>Leader ko band karo, network kaato — system khud sambhalega. Kisi node par tap karke use band / chalu karo.</p>
+      </div>
+      <div class="stat-chips" id="statChips">
+        <span class="chip" id="aliveChip">Alive: —</span>
+        <span class="chip" id="majorityChip">Majority: 3/5</span>
+        <span class="chip" id="storageChip" hidden></span>
+      </div>
+    </div>
+
+    <div class="stage" id="stage">
+      <div class="zone zone-minority" aria-hidden="true"><span>Minority · [A, B] · sirf 2</span></div>
+      <div class="zone zone-majority" aria-hidden="true"><span>Majority · [C, D, E] · 3</span></div>
+      <div class="partition-line" aria-hidden="true"></div>
+      <svg id="wires" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div class="partition-banner" id="partitionBanner">✂ NETWORK KATA HUA — [A, B] | [C, D, E]</div>
+      <!-- node buttons are created by app.js -->
+    </div>
+
+    <div class="stage-note" id="stageNote" role="status" aria-live="polite"></div>
+
+    <div class="legend" aria-label="Legend">
+      <span><i class="sw gold"></i> Leader</span>
+      <span><i class="sw violet"></i> Candidate</span>
+      <span><i class="sw grey"></i> Follower</span>
+      <span><i class="sw red"></i> Band hai</span>
+      <span class="legend-note">
+        <i class="dot-sw gold"></i> AppendEntries (data)
+        <i class="dot-sw violet"></i> RequestVote
+        <i class="dot-sw green"></i> Vote / ack jawab
+      </span>
+    </div>
+  </section>
+
+  <aside class="side">
+    <section class="panel" aria-labelledby="writeHeading">
+      <h3 id="writeHeading">✍ Data likho</h3>
+      <p class="hint">
+        Data majority (3/5) copies par pahunchne ke baad hi pakka save (commit) hota hai.
+        <em>Via node</em> badal kar follower ya minority node se likh kar dekho — asli rejection milega.
+      </p>
+      <div class="write-row">
+        <label class="field grow">
+          <span>Key</span>
+          <input id="keyInput" value="balance" autocomplete="off" spellcheck="false">
+        </label>
+        <span class="eq" aria-hidden="true">=</span>
+        <label class="field grow">
+          <span>Value</span>
+          <input id="valueInput" value="5000" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="write-row">
+        <label class="field grow">
+          <span>Kis node ke through bhejun? (via)</span>
+          <select id="viaSelect">
+            <option value="auto">Auto — current leader</option>
+            <option value="0">Node A</option>
+            <option value="1">Node B</option>
+            <option value="2">Node C</option>
+            <option value="3">Node D</option>
+            <option value="4">Node E</option>
+          </select>
+        </label>
+        <button id="writeBtn" class="btn primary write-btn">Likho</button>
+      </div>
+      <div class="result" id="writeResult" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="chaosHeading">
+      <h3 id="chaosHeading">💥 Chaos controls</h3>
+      <div class="btn-grid">
+        <button id="killLeaderBtn" class="btn danger">💀 Leader band karo</button>
+        <button id="partitionBtn" class="btn">✂ Network kaato (2 | 3)</button>
+        <button id="healBtn" class="btn">🔧 Sab theek karo (heal)</button>
+        <button id="resetBtn" class="btn ghost">↺ Reset</button>
+      </div>
+      <div class="result" id="chaosResult" role="status" aria-live="polite"></div>
+      <p class="hint">
+        Node par tap = band / chalu. 3 servers band karoge to majority nahi banegi aur write
+        reject hoga — yahi safety hai, sir. Galat data save hone se behtar hai data ruk jaye.
+      </p>
+    </section>
+
+    <section class="panel grow" aria-labelledby="eventsHeading">
+      <h3 id="eventsHeading">📜 Kya ho raha hai <span class="live-tag" id="eventsLiveTag">live</span></h3>
+      <div class="events" id="events">
+        <div class="event muted-event">Backend se judne ka wait kar raha hun…</div>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<section class="logs" id="logsSection" aria-labelledby="logsHeading">
+  <div class="logs-head">
+    <div>
+      <h2 id="logsHeading">Har server ki copy (log)</h2>
+      <p class="hint">
+        <span class="pill committed-pill">committed</span> = pakka save ·
+        <span class="pill pending-pill">pending</span> = abhi pakka nahi.
+        Commit line ke upar wala data kabhi nahi badlega. Sab copies ek jaisi honi chahiye — yahi consistency hai.
+      </p>
+    </div>
+    <div class="consistency-badge" id="consistencyBadge" role="status">Copies: —</div>
+  </div>
+  <div class="log-grid" id="logGrid"></div>
+</section>
+
+<footer>
+  <p>Quorum · Raft consensus, scratch se Java mein · Leader mare to system khud sambhal le, network kate to data galat na ho.</p>
+  <p class="api-line" id="apiLine"></p>
+</footer>
+
+<script src="src/config.js"></script>
+<script src="src/app.js"></script>
+</body>
+</html>
