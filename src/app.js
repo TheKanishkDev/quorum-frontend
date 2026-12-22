@@ -726,12 +726,12 @@
     });
   }
   function fxRing(id, rgb, delay, maxR) {
-    fx.rings.push({ id: id, start: performance.now() + (delay || 0), dur: 800,
+    fx.rings.push({ id: id, start: performance.now() + (delay || 0), dur: 1100,
                     rgb: rgb, maxR: maxR || 84 });
     fxStart();
   }
   function fxFlash(id, rgb, maxR) {
-    fx.flashes.push({ id: id, start: performance.now(), dur: 850,
+    fx.flashes.push({ id: id, start: performance.now(), dur: 1200,
                       rgb: rgb, maxR: maxR || 155 });
     fxStart();
   }
@@ -826,10 +826,10 @@
   function fxCommitBurst(leaderId, savedIds) {
     fxFlash(leaderId, '246,194,107', 165);
     fxRing(leaderId, '246,194,107', 0, 96);
-    fxRing(leaderId, '246,194,107', 130, 128);
-    fxRing(leaderId, '47,191,143', 260, 158);
+    fxRing(leaderId, '246,194,107', 190, 128);
+    fxRing(leaderId, '47,191,143', 380, 158);
     savedIds.forEach(function (id) {
-      if (id !== leaderId) fxRing(id, '47,191,143', 60, 88);
+      if (id !== leaderId) fxRing(id, '47,191,143', 90, 88);
     });
   }
 
@@ -926,9 +926,16 @@
       staged.entryTerm = leaderEntry ? leaderEntry.term : leaderNode.term;
       var viaForward = staged.viaId != null && staged.viaId !== leaderId &&
         state.nodes[staged.viaId] && !state.nodes[staged.viaId].down;
+      // Paced for readability (~6.6s end to end for a five-node write):
+      // each AppendEntries packet travels slowly enough to follow, the
+      // copy-saved moment is held before the acknowledgement returns, and
+      // the commit flip at majority is held a beat before the remaining
+      // replicas complete.
       var T = viaForward
-        ? { append: 140, out: 430, ack: 330, overlap: 90, commitPause: 120, final: 240 }
-        : { append: 240, out: 460, ack: 360, overlap: 110, commitPause: 150, final: 260 };
+        ? { forward: 700, append: 400, out: 700, savedHold: 180, ack: 500,
+            overlap: 100, commitPause: 500, final: 400 }
+        : { append: 450, out: 750, savedHold: 200, ack: 550,
+            overlap: 120, commitPause: 550, final: 450 };
       var announce = function (phase, text) {
         els.stageNote.textContent = text;
         if (onProgress) onProgress(phase, text);
@@ -940,7 +947,7 @@
         if (currentState) render(currentState);
         announce('forwarding', 'Write received by ' + name(staged.viaId) +
           ' — forwarding to leader ' + name(leaderId) + '…');
-        await fxLeg(staged.viaId, leaderId, 420, 'forward');
+        await fxLeg(staged.viaId, leaderId, T.forward, 'forward');
         delete staged.status[staged.viaId];
       }
       staged.status[leaderId] = 'appending';
@@ -966,8 +973,12 @@
         staged.savedCount += 1;
         staged.status[f.id] = staged.committed ? 'committed' : 'saved';
         fxRing(f.id, '246,194,107', 0, 88);
-        fxRing(f.id, '47,191,143', 95, 72);
+        fxRing(f.id, '47,191,143', 140, 72);
         if (currentState) render(currentState);
+        announce(staged.committed ? 'committed' : 'saved',
+          name(f.id) + ' saved its copy (' + staged.savedCount + '/' + staged.total +
+          ')' + (staged.committed ? ' — committed entry applied.' : ''));
+        await sleep(T.savedHold);
         lastAck = fxLeg(f.id, leaderId, T.ack, 'ack');
         if (!staged.committed && staged.savedCount >= staged.majority) {
           announce('ack', name(f.id) + ' saved its copy (' + staged.savedCount + '/' +
@@ -978,7 +989,7 @@
             staged.status[id] = 'committed';
           });
           els.stage.classList.add('commit-flash');
-          setTimeout(function () { els.stage.classList.remove('commit-flash'); }, 950);
+          setTimeout(function () { els.stage.classList.remove('commit-flash'); }, 1350);
           fxCommitBurst(leaderId, Object.keys(staged.saved).map(Number));
           if (currentState) render(currentState);
           announce('committed', 'Majority reached (' + staged.majority + '/' +
