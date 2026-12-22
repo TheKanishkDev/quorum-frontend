@@ -500,3 +500,47 @@ footer { text-align: center; margin-top: 22px; font-size: 12.5px; }
     transition-duration: .01ms !important;
   }
 }
+
+/* ------------------------------------------------------ election staging */
+.leader-badge.election-live {
+  color: #c4aeff; border-color: rgba(155, 123, 255, .6);
+  background: var(--violet-soft);
+  box-shadow: 0 0 22px rgba(155, 123, 255, .22);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+.stage.election-active {
+  box-shadow: inset 0 0 0 1.5px rgba(155, 123, 255, .45),
+    inset 0 0 80px rgba(155, 123, 255, .12);
+}
+.node.candidate .node-letter {
+  background: linear-gradient(145deg, #b79bff, var(--violet));
+  color: #160b33; border-color: transparent;
+}
+.node-save.election-badge.candidate {
+  color: #ece4ff;
+  background: linear-gradient(145deg, #b79bff, var(--violet));
+  box-shadow: 0 6px 18px rgba(155, 123, 255, .5);
+}
+.node-save.election-badge.granted {
+  color: #0c2a1f;
+  background: linear-gradient(145deg, #5fe3b8, var(--green));
+  box-shadow: 0 6px 18px rgba(47, 191, 143, .45);
+}
+.node-save.election-badge.denied {
+  color: #fff;
+  background: linear-gradient(145deg, #ff7189, var(--red));
+  box-shadow: 0 6px 18px rgba(240, 82, 106, .45);
+}
+@media (max-width: 640px) {
+  .node-save.election-badge { font-size: 8.5px; padding: 3px 7px; }
+}
+.node-save.connecting {
+  color: #ece4ff;
+  background: linear-gradient(145deg, #b79bff, var(--violet));
+  box-shadow: 0 6px 18px rgba(155, 123, 255, .5);
+}
+.node-save.pending {
+  color: #1a1102;
+  background: linear-gradient(145deg, #ffe1a8, var(--gold));
+  box-shadow: 0 6px 18px rgba(232, 163, 61, .5);
+}

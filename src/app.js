@@ -91,6 +91,12 @@
   var logsSig = '';
   var viaSig = '';
   var staging = null;      // active replication staging mask/sequence, or null
+  var election = null;     // active leader-election staging mask/sequence, or null
+  var electionQueue = [];  // parsed real election outcomes waiting to be staged
+  var lastElectionEventId = null; // election events at/below this are history
+  var prevLeaderId = null;        // leader in the previous state snapshot
+  var lastFailedElectionStagedAt = 0;
+  var electionWaiters = [];       // resolvers waiting for the sequence to end
 
   // ------------------------------------------------------------- node cards
   var nodeEls = [];
@@ -367,7 +373,7 @@
   // ------------------------------------------------------------ control gate
   var demoActive = false;
   function refreshControlStates() {
-    var usable = !!currentState && connMode !== 'offline' && !demoActive && !staging;
+    var usable = !!currentState && connMode !== 'offline' && !demoActive && !staging && !election;
     [els.writeBtn, els.keyInput, els.valueInput, els.viaSelect,
      els.killLeaderBtn, els.partitionBtn, els.healBtn, els.resetBtn].forEach(function (el) {
       el.disabled = !usable;
@@ -376,8 +382,8 @@
     if (usable && currentState) {
       els.killLeaderBtn.disabled = currentState.leaderId == null;
     }
-    els.demoStartBtn.disabled = !currentState || demoActive || !!staging;
-    els.demoExitBtn.disabled = !!staging;
+    els.demoStartBtn.disabled = !currentState || demoActive || !!staging || !!election;
+    els.demoExitBtn.disabled = !!staging || !!election;
     document.body.classList.toggle('demo-active', demoActive);
   }
 
@@ -387,6 +393,7 @@
     lastSuccessAt = Date.now();
     if (source === 'stream') sseHealthy = true;
     fetchHealthOnce();
+    observeElections(state);
     render(state);
     updateConn();
   }
@@ -454,10 +461,18 @@
     var leader = state.leaderId != null ? nodes[state.leaderId] : null;
     if (leader && leader.down) leader = null;
 
-    els.leaderBadge.textContent = leader
-      ? 'Leader: ' + leader.name + ' · term ' + leader.term
-      : 'Leader: election in progress…';
-    els.leaderBadge.className = 'leader-badge' + (leader ? '' : ' none');
+    if (election && election.phase !== 'done') {
+      els.leaderBadge.textContent = election.candidateId != null
+        ? 'Election in progress · term ' + election.term + ' · votes ' +
+          election.count + '/' + election.total
+        : 'Leader down — election pending…';
+      els.leaderBadge.className = 'leader-badge none election-live';
+    } else {
+      els.leaderBadge.textContent = leader
+        ? 'Leader: ' + leader.name + ' · term ' + leader.term
+        : 'Leader: election in progress…';
+      els.leaderBadge.className = 'leader-badge' + (leader ? '' : ' none');
+    }
     els.aliveChip.textContent = 'Alive: ' + alive + '/5';
     els.aliveChip.className = 'chip' + (alive >= 3 ? ' good' : ' bad');
     els.majorityChip.textContent = 'Majority: ' + (state.majority || 3) + '/5' +
@@ -483,30 +498,39 @@
       var commitIdx = view ? view.commitIndex : n.commitIndex;
       var sig = [n.name, role, n.term, logLen, commitIdx,
         kvText(view ? view.kv : n.kv), state.partitioned ? n.group : -1,
-        stagingSig()].join('|');
+        stagingSig(), electionSig()].join('|');
       if (sig === el.sig) return;
       el.sig = sig;
       var saveStatus = staging ? staging.status[n.id] : null;
+      var eView = electionNodeView(n);
+      var shownRole = eView ? eView.role : role;
       el.btn.className = 'node' + (n.down ? ' down'
-        : role === 'LEADER' ? ' leader'
-        : role === 'CANDIDATE' ? ' candidate' : ' follower') +
+        : shownRole === 'LEADER' ? ' leader'
+        : shownRole === 'CANDIDATE' ? ' candidate' : ' follower') +
         (saveStatus === 'saving' || saveStatus === 'forwarding' ||
-         saveStatus === 'appending' ? ' saving'
+         saveStatus === 'appending' || saveStatus === 'pending' ||
+         saveStatus === 'connecting' ? ' saving'
         : saveStatus === 'saved' ? ' just-saved'
-        : saveStatus === 'committed' ? ' committed-flip' : '');
+        : saveStatus === 'committed' ? ' committed-flip'
+        : eView && eView.cls ? ' ' + eView.cls : '');
       el.crown.textContent = '';
       el.name.textContent = n.name || ('Node ' + LETTERS[i]);
-      el.role.textContent = n.down ? 'down' : role.toLowerCase();
-      el.meta.textContent = 'term ' + n.term +
+      el.role.textContent = n.down ? 'down' : shownRole.toLowerCase();
+      el.meta.textContent = 'term ' + (eView && eView.term != null ? eView.term : n.term) +
         ' · log ' + logLen + ' · commit ' + commitIdx;
       if (saveStatus) {
         el.save.hidden = false;
         el.save.className = 'node-save ' + saveStatus;
         el.save.textContent = {
-          forwarding: 'forwarding…', appending: 'pending…',
-          saving: 'replicating…', saved: 'copy saved ✓',
+          forwarding: 'forwarding…', pending: 'pending…',
+          appending: 'saving…', connecting: 'connecting…',
+          saving: 'saving…', saved: 'copy saved ✓',
           committed: 'committed ✓'
         }[saveStatus] || '';
+      } else if (eView && eView.badge) {
+        el.save.hidden = false;
+        el.save.className = 'node-save election-badge ' + (eView.badgeCls || '');
+        el.save.textContent = eView.badge;
       } else el.save.hidden = true;
       var kv = kvText(view ? view.kv : n.kv);
       el.kv.textContent = kv;
@@ -519,7 +543,7 @@
       el.btn.title = (n.name || 'Node ' + LETTERS[i]) + ' — click to ' +
         (n.down ? 'start' : 'stop') + ' this node';
       el.btn.setAttribute('aria-label',
-        (n.name || 'Node ' + LETTERS[i]) + ', ' + (n.down ? 'down' : role.toLowerCase()) +
+        (n.name || 'Node ' + LETTERS[i]) + ', ' + (n.down ? 'down' : shownRole.toLowerCase()) +
         ', term ' + n.term + '. Activate to ' + (n.down ? 'start' : 'stop') + ' this node.');
     });
     drawWires();
@@ -536,7 +560,7 @@
       messages.slice().sort(function (x, y) { return x.id - y.id; }).forEach(function (m) {
         if (m.id > lastMessageId) {
           lastMessageId = m.id;
-          if (!staging) spawnPacket(m.from, m.to, m.type);
+          if (!staging && !election) spawnPacket(m.from, m.to, m.type);
         }
       });
     }
@@ -547,12 +571,15 @@
 
   function renderEvents(state) {
     var events = (state.events || []).filter(function (e) {
-      // Hold write events back until the staged sequence completes, so the
-      // timeline does not reveal the commit before the majority flip.
-      return !staging || (e.id || 0) <= staging.preEventMaxId;
+      // Hold write/election events back until the staged sequence completes,
+      // so the timeline does not reveal the outcome before it is shown.
+      if (staging && (e.id || 0) > staging.preEventMaxId) return false;
+      if (election && (e.id || 0) > election.preEventMaxId) return false;
+      return true;
     }).slice(0, 50);
     var sig = events.length + ':' + (events[0] ? events[0].id : 0) + ':' +
-      (events.length ? events[events.length - 1].id : 0) + ':' + stagingSig();
+      (events.length ? events[events.length - 1].id : 0) + ':' + stagingSig() +
+      ':' + electionSig();
     if (sig === eventsSig) return;
     eventsSig = sig;
     if (!events.length) {
@@ -572,7 +599,7 @@
     var sig = nodes.map(function (n) {
       return n.id + ':' + (n.down ? 'D' : n.role) + ':' + n.term + ':' +
         logSignature(n) + ':' + kvText(n.kv) + ':' + (state.partitioned ? n.group : -1);
-    }).join(';;') + '##' + stagingSig();
+    }).join(';;') + '##' + stagingSig() + '##' + electionSig();
     if (sig === logsSig) return;
     logsSig = sig;
 
@@ -633,10 +660,12 @@
         }
       }
       var kv = kvText(view ? view.kv : n.kv);
-      return '<div class="log-card' + (!n.down && n.role === 'LEADER' ? ' leader' : '') +
+      var eView = electionNodeView(n);
+      var shownRole = eView ? eView.role : n.role;
+      return '<div class="log-card' + (!n.down && shownRole === 'LEADER' ? ' leader' : '') +
         (n.down ? ' down' : '') + (diverged ? ' diverged' : '') + '">' +
         '<h4>' + esc(n.name || ('Node ' + LETTERS[n.id])) +
-        ' <span>' + (n.down ? 'down' : String(n.role || '').toLowerCase()) +
+        ' <span>' + (n.down ? 'down' : String(shownRole || '').toLowerCase()) +
         ' · term ' + n.term + '</span></h4>' +
         '<div class="log-meta">log ' +
         (view ? view.logLength : (n.logLength != null ? n.logLength : log.length)) +
@@ -664,11 +693,14 @@
   // so an SSE state push cannot flash the finished state early. Rendering
   // consults stagedView() to hold each node's entry/kv/commitIndex back
   // until that node's moment in the sequence.
-  var fx = { raf: 0, legs: [], rings: [], flashes: [], w: 0, h: 0 };
+  var fx = { raf: 0, legs: [], rings: [], flashes: [], links: [], w: 0, h: 0 };
   var FX_COLORS = {
     append: ['246,194,107', '#fff3df'],
     ack: ['47,191,143', '#d9fff1'],
-    forward: ['155,123,255', '#ece4ff']
+    forward: ['155,123,255', '#ece4ff'],
+    vote: ['155,123,255', '#ece4ff'],
+    grant: ['47,191,143', '#d9fff1'],
+    deny: ['240,82,106', '#ffe0e6']
   };
   function fxResize() {
     var rect = els.stage.getBoundingClientRect();
@@ -725,6 +757,27 @@
       setTimeout(function () { fxFinishLeg(leg); }, dur + 30);
     });
   }
+  // A connection that visibly establishes between two nodes: the link
+  // draws itself slowly from source to target, then stays lit (pulsing
+  // glow) while the packet, save and acknowledgement complete over it.
+  function fxEstablishLink(from, to, dur, kind) {
+    return new Promise(function (resolve) {
+      var leg = { from: from, to: to, start: performance.now(), dur: dur,
+                  kind: kind || 'append', mode: 'link', done: false,
+                  resolve: function () {
+                    fx.links.push({ from: from, to: to, kind: kind || 'append' });
+                    resolve();
+                  } };
+      fx.legs.push(leg);
+      fxStart();
+      setTimeout(function () { fxFinishLeg(leg); }, dur + 30);
+    });
+  }
+  function fxReleaseLink(from, to) {
+    fx.links = fx.links.filter(function (l) {
+      return !(l.from === from && l.to === to);
+    });
+  }
   function fxRing(id, rgb, delay, maxR) {
     fx.rings.push({ id: id, start: performance.now() + (delay || 0), dur: 1100,
                     rgb: rgb, maxR: maxR || 84 });
@@ -740,7 +793,7 @@
     fxResize();
     var step = function (now) {
       fxDraw(now);
-      if (fx.legs.length || fx.rings.length || fx.flashes.length) {
+      if (fx.legs.length || fx.rings.length || fx.flashes.length || fx.links.length) {
         fx.raf = requestAnimationFrame(step);
       } else {
         fx.raf = 0;
@@ -783,6 +836,17 @@
       ctx.beginPath(); ctx.arc(c[0], c[1], r * 0.72, 0, Math.PI * 2); ctx.stroke();
       return true;
     });
+    fx.links.forEach(function (link) {
+      var colors = FX_COLORS[link.kind] || FX_COLORS.append;
+      var pulse = 0.42 + 0.22 * Math.sin(now / 190);
+      fxPath(ctx, fxCurve(link.from, link.to), 0, 1);
+      ctx.strokeStyle = 'rgba(' + colors[0] + ',' + pulse.toFixed(3) + ')';
+      ctx.lineWidth = 2.6;
+      ctx.shadowColor = 'rgba(' + colors[0] + ',0.9)';
+      ctx.shadowBlur = 14;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    });
     var finished = [];
     fx.legs.slice().forEach(function (leg) {
       var colors = FX_COLORS[leg.kind] || FX_COLORS.append;
@@ -790,12 +854,12 @@
       var tRaw = Math.min(1, (now - leg.start) / leg.dur);
       var t = fxEaseInOut(tRaw);
       var curve = fxCurve(leg.from, leg.to);
-      var scale = leg.kind === 'ack' ? 0.72 : 1;
+      var scale = (leg.kind === 'ack' || leg.kind === 'grant' || leg.kind === 'deny') ? 0.72 : 1;
       fxPath(ctx, curve, 0, 1);
       ctx.strokeStyle = 'rgba(' + rgb + ',0.16)';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      var t0 = Math.max(0, t - 0.42);
+      var t0 = leg.mode === 'link' ? 0 : Math.max(0, t - 0.42);
       var pStart = fxPoint(curve, t0), pHead = fxPoint(curve, t);
       var grad = ctx.createLinearGradient(pStart[0], pStart[1], pHead[0], pHead[1]);
       grad.addColorStop(0, 'rgba(' + rgb + ',0)');
@@ -926,16 +990,18 @@
       staged.entryTerm = leaderEntry ? leaderEntry.term : leaderNode.term;
       var viaForward = staged.viaId != null && staged.viaId !== leaderId &&
         state.nodes[staged.viaId] && !state.nodes[staged.viaId].down;
-      // Paced for readability (~6.6s end to end for a five-node write):
-      // each AppendEntries packet travels slowly enough to follow, the
-      // copy-saved moment is held before the acknowledgement returns, and
-      // the commit flip at majority is held a beat before the remaining
-      // replicas complete.
-      var T = viaForward
-        ? { forward: 700, append: 400, out: 700, savedHold: 180, ack: 500,
-            overlap: 100, commitPause: 500, final: 400 }
-        : { append: 450, out: 750, savedHold: 200, ack: 550,
-            overlap: 120, commitPause: 550, final: 450 };
+      // Choreography (paced so every state is readable, ~13-15s for a
+      // five-node write): the entry appears PENDING on the leader and is
+      // visibly saved there first. Then, strictly one follower at a time,
+      // a connection establishes leader -> follower (the link draws and
+      // stays lit), the AppendEntries packet travels over it, the
+      // follower saves and shows COMMITTED, and the acknowledgement
+      // returns over the same connection before the next follower's leg
+      // begins. The entry is globally committed when the acknowledgement
+      // that reaches majority (3/5) returns to the leader.
+      var T = { forward: 850, pending: 600, leaderSave: 700, leaderHold: 450,
+                connect: 650, out: 700, savedHold: 400, committedHold: 350,
+                ack: 600, legPause: 200, commitPause: 650, final: 500 };
       var announce = function (phase, text) {
         els.stageNote.textContent = text;
         if (onProgress) onProgress(phase, text);
@@ -950,40 +1016,61 @@
         await fxLeg(staged.viaId, leaderId, T.forward, 'forward');
         delete staged.status[staged.viaId];
       }
+      // 1) Leader first: PENDING, visibly saving, then saved on the leader.
+      staged.status[leaderId] = 'pending';
+      if (currentState) render(currentState);
+      announce('pending', 'Write received — leader ' + name(leaderId) +
+        ' holds ' + kvLabel + ' as pending…');
+      fxRing(leaderId, '246,194,107', 0, 88);
+      await sleep(T.pending);
       staged.status[leaderId] = 'appending';
       if (currentState) render(currentState);
-      announce('appending', 'Leader ' + name(leaderId) + ' appended ' + kvLabel +
-        ' to its log — pending replication…');
-      fxRing(leaderId, '246,194,107', 0, 88);
-      await sleep(T.append);
+      announce('appending', 'Leader ' + name(leaderId) +
+        ' is saving ' + kvLabel + ' to its log…');
+      fxRing(leaderId, '246,194,107', 0, 96);
+      await sleep(T.leaderSave);
       staged.saved[leaderId] = true;
       staged.savedCount = 1;
       staged.status[leaderId] = 'saved';
+      fxRing(leaderId, '47,191,143', 0, 88);
       if (currentState) render(currentState);
-      var lastAck = null;
+      announce('saved', 'Saved on leader ' + name(leaderId) + ' (1/' +
+        staged.total + ') — now replicating to followers, one at a time…');
+      await sleep(T.leaderHold);
+
+      // 2) Sequential round trips: leader -> follower -> leader.
       for (var i = 0; i < followers.length; i++) {
         var f = followers[i];
+        staged.status[f.id] = 'connecting';
+        if (currentState) render(currentState);
+        announce('connecting', 'Leader ' + name(leaderId) +
+          ' establishing a connection to ' + name(f.id) + '…');
+        await fxEstablishLink(leaderId, f.id, T.connect, 'append');
+        fxRing(f.id, '246,194,107', 0, 80);
         staged.status[f.id] = 'saving';
         if (currentState) render(currentState);
-        announce('replicating', 'Replicating to ' + name(f.id) +
-          ' via AppendEntries… (' + staged.savedCount + '/' + staged.total +
-          ' copies saved)');
+        announce('replicating', 'Connection established — sending ' + kvLabel +
+          ' to ' + name(f.id) + ' via AppendEntries…');
         await fxLeg(leaderId, f.id, T.out, 'append');
         staged.saved[f.id] = true;
         staged.savedCount += 1;
-        staged.status[f.id] = staged.committed ? 'committed' : 'saved';
+        staged.status[f.id] = 'saved';
         fxRing(f.id, '246,194,107', 0, 88);
-        fxRing(f.id, '47,191,143', 140, 72);
+        fxRing(f.id, '47,191,143', 160, 72);
         if (currentState) render(currentState);
-        announce(staged.committed ? 'committed' : 'saved',
-          name(f.id) + ' saved its copy (' + staged.savedCount + '/' + staged.total +
-          ')' + (staged.committed ? ' — committed entry applied.' : ''));
+        announce('saved', name(f.id) + ' saved its copy (' + staged.savedCount +
+          '/' + staged.total + ')…');
         await sleep(T.savedHold);
-        lastAck = fxLeg(f.id, leaderId, T.ack, 'ack');
+        staged.status[f.id] = 'committed';
+        if (currentState) render(currentState);
+        announce('ack', name(f.id) + ' committed its copy (' + staged.savedCount +
+          '/' + staged.total + ') — acknowledgement returning to leader ' +
+          name(leaderId) + '…');
+        await sleep(T.committedHold);
+        await fxLeg(f.id, leaderId, T.ack, 'ack');
+        fxReleaseLink(leaderId, f.id);
+        fxRing(leaderId, '47,191,143', 0, 80);
         if (!staged.committed && staged.savedCount >= staged.majority) {
-          announce('ack', name(f.id) + ' saved its copy (' + staged.savedCount + '/' +
-            staged.total + ') — acknowledgement returning to leader…');
-          await lastAck;
           staged.committed = true;
           Object.keys(staged.saved).forEach(function (id) {
             staged.status[id] = 'committed';
@@ -998,13 +1085,12 @@
           await sleep(T.commitPause);
         } else {
           announce(staged.committed ? 'committed' : 'ack',
-            name(f.id) + ' saved its copy (' + staged.savedCount + '/' + staged.total +
-            ')' + (staged.committed ? ' — committed entry applied.'
-              : ' — acknowledgement returning to leader…'));
-          await sleep(T.overlap);
+            'Acknowledgement received from ' + name(f.id) + ' (' +
+            staged.savedCount + '/' + staged.total + ' copies committed)' +
+            (i < followers.length - 1 ? ' — next follower…' : '.'));
+          await sleep(T.legPause);
         }
       }
-      if (lastAck) await lastAck;
       if (!staged.committed) {
         // The service committed, but some majority copies sit on nodes that are
         // no longer reachable for the visual sequence; flip honestly now.
@@ -1030,6 +1116,342 @@
         els.stageNote.textContent = 'Guided demo in progress — manual controls are ' +
           'disabled so the walkthrough state is not disturbed.';
       }
+      pumpElectionQueue();
+    }
+  }
+
+  // --------------------------------------------------- election staging
+  // Leader election is staged visually, exactly like replication: the
+  // sequence is driven by the real election outcome reported by the
+  // cluster (candidate, term, vote count and the actual voters named in
+  // the event), never by an invented result. The moment the leader goes
+  // down, a "heartbeat lost" phase masks the stage; when the election
+  // event lands, the candidate stands, RequestVote packets travel to
+  // each reachable node, grants/denials return one by one and the vote
+  // count builds on the candidate, majority flips the candidate to
+  // leader, and heartbeats resume. Rendering consults electionNodeView()
+  // so the new leader is not revealed before the coronation moment, and
+  // the timeline holds the election event back until the sequence ends.
+  function electionSig() {
+    if (!election) return '';
+    return [election.phase, election.candidateId, election.count,
+      Object.keys(election.decisions).sort().map(function (id) {
+        return id + ':' + election.decisions[id];
+      }).join(',')].join('|');
+  }
+  function electionNodeView(n) {
+    if (!election || election.phase === 'done') return null;
+    if (n.id === election.downLeaderId && n.down) {
+      return { role: 'DOWN', badge: 'heartbeat lost', badgeCls: 'denied', cls: '' };
+    }
+    if (election.candidateId == null) {
+      // Waiting phase: nobody may be shown as leader yet.
+      return n.down ? null : { role: 'FOLLOWER' };
+    }
+    if (n.id === election.candidateId) {
+      if (election.phase === 'coronation' || election.phase === 'heartbeats') {
+        return { role: 'LEADER', term: election.term,
+                 badge: 'leader ✓ ' + election.count + '/' + election.total + ' votes',
+                 badgeCls: 'granted', cls: 'committed-flip' };
+      }
+      if (election.phase === 'failed') {
+        return { role: 'FOLLOWER', term: election.term,
+                 badge: 'no majority · ' + election.count + '/' + election.total,
+                 badgeCls: 'denied', cls: '' };
+      }
+      return { role: 'CANDIDATE', term: election.term,
+               badge: 'candidate · votes ' + election.count + '/' + election.total,
+               badgeCls: 'candidate', cls: '' };
+    }
+    if (n.down) return null;
+    var decision = election.decisions[n.id];
+    if (decision === 'granted') {
+      return { role: 'FOLLOWER', badge: 'vote granted ✓', badgeCls: 'granted', cls: 'just-saved' };
+    }
+    if (decision === 'denied') {
+      return { role: 'FOLLOWER', badge: 'vote denied ✕', badgeCls: 'denied', cls: '' };
+    }
+    if (decision === 'asked') {
+      return { role: 'FOLLOWER', badge: 'voting…', badgeCls: 'candidate', cls: 'saving' };
+    }
+    // Alive but not asked (down-side / other partition) or not yet asked:
+    // shown as a plain follower so no stale leader crown survives.
+    return { role: 'FOLLOWER' };
+  }
+  function parseElectionEvent(text) {
+    var m = /^Node ([A-E]) elected leader for term (\d+) with (\d+)\/5 votes/.exec(text || '');
+    var won = true;
+    if (!m) {
+      m = /^Node ([A-E]) did not win the election for term (\d+): received (\d+)\/5 votes/.exec(text || '');
+      won = false;
+    }
+    if (!m) return null;
+    var voters = [];
+    var vm = /Votes received from: ([^.]+)\./.exec(text);
+    if (vm) {
+      vm[1].split(',').forEach(function (part) {
+        var nm = /Node ([A-E])/.exec(part);
+        if (nm) voters.push(LETTERS.indexOf(nm[1]));
+      });
+    }
+    return {
+      candidateId: LETTERS.indexOf(m[1]), term: Number(m[2]),
+      votes: Number(m[3]), won: won, voters: voters
+    };
+  }
+  function observeElections(state) {
+    var events = (state.events || []).slice().sort(function (a, b) {
+      return (a.id || 0) - (b.id || 0);
+    });
+    var maxEventId = events.reduce(function (mx, e) {
+      return Math.max(mx, e.id || 0);
+    }, 0);
+    if (lastElectionEventId == null) {
+      // First snapshot: existing elections are history, not to be replayed.
+      lastElectionEventId = maxEventId;
+      prevLeaderId = state.leaderId;
+      return;
+    }
+    if (maxEventId < lastElectionEventId) lastElectionEventId = 0; // reset
+    var fresh = [];
+    events.forEach(function (e) {
+      if ((e.id || 0) > lastElectionEventId) {
+        var parsed = parseElectionEvent(e.text);
+        if (parsed) { parsed.eventId = e.id; fresh.push(parsed); }
+      }
+    });
+    if (maxEventId > lastElectionEventId) lastElectionEventId = maxEventId;
+
+    var leaderNow = state.leaderId;
+    var prevLeaderNode = prevLeaderId != null ? state.nodes[prevLeaderId] : null;
+    var leaderJustDown = prevLeaderId != null && prevLeaderNode && prevLeaderNode.down &&
+      leaderNow !== prevLeaderId;
+    prevLeaderId = leaderNow;
+    if (REDUCED_MOTION) return;
+
+    // Leader went down and no outcome is known yet: open the heartbeat-lost
+    // phase immediately so the failure is readable while timers run.
+    if (leaderJustDown && leaderNow == null && !election && !staging && !fresh.length) {
+      beginElectionWait(state, prevLeaderNode.id, maxEventId);
+    }
+    fresh.forEach(function (outcome) {
+      // Stale outcome (e.g. replayed after a service restart renumbered
+      // events): a candidate that is down now cannot be staged as leader.
+      if (state.nodes[outcome.candidateId] &&
+          state.nodes[outcome.candidateId].down) return;
+      // A failed election while a leader already serves (e.g. the minority
+      // side of a partition retrying) is timeline material, not a staged
+      // sequence — staging every retry would lock the controls forever.
+      // Stage failures only when the cluster truly has no leader, and at
+      // most once per cooldown window.
+      if (!outcome.won && leaderNow != null && !election) return;
+      if (!outcome.won && Date.now() - lastFailedElectionStagedAt < 15000 && !election) return;
+      electionQueue.push(outcome);
+    });
+    pumpElectionQueue();
+  }
+  function beginElectionWait(state, downLeaderId, preEventMaxId) {
+    election = {
+      phase: 'waiting', candidateId: null, term: null, count: 0, total: 5,
+      majority: state.majority || 3, decisions: {}, downLeaderId: downLeaderId,
+      preEventMaxId: preEventMaxId, startedAt: Date.now()
+    };
+    els.stage.classList.add('election-active');
+    els.stageNote.textContent = 'Heartbeat lost — leader ' +
+      nodeLabel(downLeaderId, state) + ' is down. Followers are no longer ' +
+      'receiving heartbeats; their randomized election timers are running…';
+    fxRing(downLeaderId, '240,82,106', 0, 92);
+    refreshControlStates();
+    // Safety release: if no outcome arrives (should not happen — a failed
+    // election still reports), never lock the controls indefinitely.
+    var mine = election;
+    setTimeout(function () {
+      if (election === mine && mine.phase === 'waiting' && !electionQueue.length) {
+        finishElection(mine, 'No election outcome was reported — showing live cluster state.');
+      }
+    }, 10000);
+  }
+  function pumpElectionQueue() {
+    if (!electionQueue.length) return;
+    if (staging) { setTimeout(pumpElectionQueue, 400); return; }
+    if (election && election.phase !== 'waiting') return; // sequence running
+    var outcome = electionQueue.shift();
+    // Drop stale queued outcomes if a newer one is already waiting: only
+    // the latest real result is worth staging.
+    while (electionQueue.length && electionQueue[0].eventId > outcome.eventId) {
+      outcome = electionQueue.shift();
+    }
+    // A queued failure that a serving leader has already superseded is
+    // timeline material only.
+    if (!outcome.won && currentState && currentState.leaderId != null &&
+        !(election && election.phase === 'waiting')) return;
+    stageElection(outcome);
+  }
+  function finishElection(mine, note) {
+    if (election !== mine) return;
+    election = null;
+    els.stage.classList.remove('election-active');
+    if (note) els.stageNote.textContent = note;
+    if (currentState) render(currentState);
+    refreshControlStates();
+    var waiters = electionWaiters;
+    electionWaiters = [];
+    waiters.forEach(function (resolve) { resolve(); });
+    pumpElectionQueue();
+  }
+  function waitForElection() {
+    if (!election) return Promise.resolve();
+    return new Promise(function (resolve) { electionWaiters.push(resolve); });
+  }
+  async function stageElection(outcome) {
+    var state = currentState;
+    if (!state) { electionQueue.unshift(outcome); return; }
+    var waiting = election && election.phase === 'waiting' ? election : null;
+    var downNodes = state.nodes.filter(function (n) { return n.down; });
+    var downLeaderId = waiting ? waiting.downLeaderId
+      : (downNodes.length === 1 ? downNodes[0].id : null);
+    var candidateNode = state.nodes[outcome.candidateId];
+    var asked = state.nodes.filter(function (n) {
+      return !n.down && n.id !== outcome.candidateId &&
+        (!state.partitioned || n.group === candidateNode.group);
+    }).map(function (n) { return n.id; });
+    // Granters are exactly the voters the cluster named (minus self-vote).
+    var granters = outcome.voters.filter(function (id) {
+      return id !== outcome.candidateId;
+    });
+    var mine = election = {
+      phase: 'intro', candidateId: outcome.candidateId, term: outcome.term,
+      count: 1, total: state.nodes.length, majority: state.majority || 3,
+      decisions: {}, downLeaderId: downLeaderId,
+      preEventMaxId: waiting ? waiting.preEventMaxId : outcome.eventId - 1,
+      startedAt: Date.now()
+    };
+    if (!outcome.won) lastFailedElectionStagedAt = Date.now();
+    els.stage.classList.add('election-active');
+    refreshControlStates();
+    var name = function (id) { return nodeLabel(id, currentState); };
+    var announce = function (text) {
+      if (election === mine) els.stageNote.textContent = text;
+    };
+    var abortNote = null;
+    var checkCandidateAlive = function () {
+      if (currentState && currentState.nodes[outcome.candidateId] &&
+          currentState.nodes[outcome.candidateId].down) {
+        abortNote = name(outcome.candidateId) +
+          ' went down during the election sequence — showing live cluster state.';
+        throw new Error('election-aborted');
+      }
+    };
+    try {
+      if (!waiting && downLeaderId != null && state.nodes[downLeaderId].down) {
+        announce('Heartbeat lost — leader ' + name(downLeaderId) +
+          ' is down. The remaining nodes must elect a new leader…');
+        fxRing(downLeaderId, '240,82,106', 0, 92);
+        if (currentState) render(currentState);
+        await sleep(850);
+      }
+      // Candidate stands: election timeout expired, term incremented,
+      // self-vote cast. Paced like the slowed replication (~6s total).
+      mine.phase = 'candidate';
+      announce('Election timeout — ' + name(outcome.candidateId) +
+        ' stands as candidate for term ' + outcome.term +
+        ' and votes for itself (1/' + mine.total + '). Requesting votes…');
+      fxRing(outcome.candidateId, '155,123,255', 0, 92);
+      fxRing(outcome.candidateId, '155,123,255', 220, 122);
+      if (currentState) render(currentState);
+      await sleep(650);
+      checkCandidateAlive();
+
+      // RequestVote packets travel to every reachable node, staggered so
+      // each request can be followed; decisions return one by one and the
+      // count builds on the candidate.
+      mine.phase = 'voting';
+      var legs = asked.map(function (voterId, i) {
+        return (async function () {
+          await sleep(i * 360);
+          mine.decisions[voterId] = 'asked';
+          if (currentState) render(currentState);
+          // Announce only the first request; later ones would overwrite
+          // the grant/denial captions before they can be read.
+          if (i === 0) {
+            announce(name(outcome.candidateId) + ' requests votes ' +
+              '(RequestVote, term ' + outcome.term + ')…');
+          }
+          await fxLeg(outcome.candidateId, voterId, 680, 'vote');
+          var granted = granters.indexOf(voterId) >= 0;
+          await sleep(240);
+          if (granted) {
+            fxRing(voterId, '47,191,143', 0, 80);
+            await fxLeg(voterId, outcome.candidateId, 540, 'grant');
+            mine.decisions[voterId] = 'granted';
+            mine.count += 1;
+            fxRing(outcome.candidateId, '47,191,143', 0, 84);
+            announce(name(voterId) + ' granted its vote — ' +
+              name(outcome.candidateId) + ' now holds ' + mine.count + '/' +
+              mine.total + ' votes' +
+              (mine.count >= mine.majority ? ' (majority reached).' : '.'));
+          } else {
+            fxRing(voterId, '240,82,106', 0, 80);
+            await fxLeg(voterId, outcome.candidateId, 540, 'deny');
+            mine.decisions[voterId] = 'denied';
+            announce(name(voterId) + ' denied its vote — ' +
+              name(outcome.candidateId) + ' still holds ' + mine.count + '/' +
+              mine.total + ' votes.');
+          }
+          if (currentState) render(currentState);
+          checkCandidateAlive();
+        })();
+      });
+      await Promise.all(legs);
+      checkCandidateAlive();
+      // The staged count must land on the cluster's reported total; if a
+      // voter was unreachable by the time state was read, trust the event.
+      mine.count = outcome.votes;
+
+      if (outcome.won) {
+        mine.phase = 'coronation';
+        els.stage.classList.add('commit-flash');
+        setTimeout(function () { els.stage.classList.remove('commit-flash'); }, 1350);
+        fxFlash(outcome.candidateId, '246,194,107', 175);
+        fxRing(outcome.candidateId, '246,194,107', 0, 100);
+        fxRing(outcome.candidateId, '246,194,107', 200, 134);
+        fxRing(outcome.candidateId, '47,191,143', 400, 164);
+        announce(name(outcome.candidateId) + ' elected leader · term ' +
+          outcome.term + ' · ' + outcome.votes + '/' + mine.total +
+          ' votes (majority: ' + mine.majority + ').');
+        if (currentState) render(currentState);
+        await sleep(1050);
+        mine.phase = 'heartbeats';
+        var followers = asked.filter(function (id) {
+          return currentState && !currentState.nodes[id].down;
+        });
+        announce('Heartbeats resumed — leader ' + name(outcome.candidateId) +
+          ' is sending AppendEntries heartbeats to its followers…');
+        if (currentState) render(currentState);
+        await Promise.all(followers.map(function (fid, i) {
+          return (async function () {
+            await sleep(i * 200);
+            await fxLeg(outcome.candidateId, fid, 620, 'append');
+            fxRing(fid, '246,194,107', 0, 76);
+          })();
+        }));
+        await sleep(420);
+        announce(name(outcome.candidateId) + ' is leader for term ' +
+          outcome.term + ' — heartbeats flowing, cluster available for writes.');
+      } else {
+        mine.phase = 'failed';
+        fxRing(outcome.candidateId, '240,82,106', 0, 96);
+        announce(name(outcome.candidateId) + ' did not win term ' + outcome.term +
+          ': ' + outcome.votes + '/' + mine.total + ' votes, short of the ' +
+          'majority of ' + mine.majority + '. Randomized election timeouts ' +
+          'stagger the next round so a majority can form.');
+        if (currentState) render(currentState);
+        await sleep(1100);
+      }
+    } catch (err) {
+      if (!abortNote) throw err;
+    } finally {
+      finishElection(mine, abortNote);
     }
   }
 
@@ -1046,6 +1468,13 @@
   }
 
   function doWrite(key, value, via, onProgress) {
+    // Never overlap the election sequence: the write staging mask and the
+    // election mask share the stage, badges and captions.
+    if (election) {
+      return waitForElection().then(function () {
+        return doWrite(key, value, via, onProgress);
+      });
+    }
     var body = { key: key, value: value };
     var viaId = null;
     if (via !== 'auto' && via != null && via !== '') {
