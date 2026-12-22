@@ -1,4 +1,4 @@
-// Tiny zero-dependency static server for local dev/preview.
+// Tiny zero-dependency static file host for local dev/preview.
 // Usage: node scripts/serve.mjs [dir]   (default: project root, port 5173)
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';

@@ -1,5 +1,5 @@
 // Build: copy static files to dist/ and bake the API base URL from
-// VITE_API_URL (set this in Vercel to the Render backend URL).
+// VITE_API_URL (set this in Vercel to the deployed cluster service URL).
 // Local default: http://localhost:8080
 import { cpSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
