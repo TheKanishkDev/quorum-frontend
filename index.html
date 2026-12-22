@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Quorum — Distributed Systems Chaos Lab</title>
-<meta name="description" content="5 servers, one system. Kill the leader, cut the network, and watch Raft consensus keep data safe.">
+<title>Quorum — Distributed Consensus Lab</title>
+<meta name="description" content="Five-node Raft cluster. Stop the leader, partition the network, and observe consensus preserve committed data.">
 <link rel="stylesheet" href="src/styles.css">
 </head>
 <body>
@@ -14,21 +14,21 @@
     <div class="mark" aria-hidden="true">Q</div>
     <div class="brand-text">
       <h1>QUORUM</h1>
-      <p>Distributed Systems Chaos Lab · 5 servers, ek system</p>
+      <p>Distributed Consensus Lab · Five nodes, one replicated log</p>
     </div>
   </div>
   <div class="top-right">
     <div class="leader-badge" id="leaderBadge" role="status">Leader: —</div>
     <div class="status connecting" id="connStatus" role="status">
       <span class="dot" aria-hidden="true"></span>
-      <span id="connText">Backend se jud raha hai…</span>
+      <span id="connText">Connecting to cluster service…</span>
     </div>
   </div>
 </header>
 
 <div class="offline-banner" id="offlineBanner" role="alert" hidden>
-  <strong>Backend offline hai, sir.</strong>
-  <span id="offlineText">Pehle backend chalao, phir ye page khud jud jayega — refresh ki zaroorat nahi.</span>
+  <strong>Cluster service unreachable.</strong>
+  <span id="offlineText">Start the cluster service, then this page will reconnect automatically — no refresh needed.</span>
 </div>
 
 <!-- Guided demo -->
@@ -38,21 +38,21 @@
       <span class="demo-tag">Guided demo</span>
       <span class="demo-progress" id="demoProgress" aria-hidden="true"></span>
     </div>
-    <h2 id="demoHeading">Poori kahani, step by step — live backend par</h2>
+    <h2 id="demoHeading">Raft Consensus, Step by Step — Against the Live Cluster</h2>
     <p class="demo-body" id="demoBody">
-      Sir, ye demo koi recording nahi hai. Har step asli cluster par hoga: leader election,
-      data write, leader ki maut, network partition, minority ka rejection, aur phir heal.
-      Har step se pehle plain language mein samjhaunga ki kya hone wala hai, aur step ke baad
-      bataunga ki asal mein kya hua. Aap bas <strong>Next</strong> dabate jao aur stage par dekho.
+      This demo is not a recording. Every step executes against the live cluster: leader election,
+      a replicated write, leader failure, a network partition, minority-write rejection, and healing.
+      Each step explains the expected protocol behavior before it runs and reports the observed
+      result afterwards. Select <strong>Next</strong> to proceed and watch the cluster view.
     </p>
     <div class="demo-status" id="demoStatus" role="status" aria-live="polite"></div>
   </div>
   <div class="demo-controls">
-    <button id="demoStartBtn" class="btn primary big">▶ Guided demo chalao</button>
-    <button id="demoActionBtn" class="btn primary big" hidden>Ye step chalao →</button>
-    <button id="demoRetryBtn" class="btn big" hidden>↺ Step dobara try karo</button>
-    <button id="demoExitBtn" class="btn ghost big" hidden>Demo band karo</button>
-    <a class="demo-jump" href="#stageCard">Stage dekho ↓</a>
+    <button id="demoStartBtn" class="btn primary big">▶ Start Guided Demo</button>
+    <button id="demoActionBtn" class="btn primary big" hidden>Run This Step →</button>
+    <button id="demoRetryBtn" class="btn big" hidden>↺ Retry Step</button>
+    <button id="demoExitBtn" class="btn ghost big" hidden>Exit Demo</button>
+    <a class="demo-jump" href="#stageCard">View Cluster ↓</a>
   </div>
 </section>
 
@@ -61,7 +61,7 @@
     <div class="stage-head">
       <div>
         <h2>Live Cluster</h2>
-        <p>Leader ko band karo, network kaato — system khud sambhalega. Kisi node par tap karke use band / chalu karo.</p>
+        <p>Stop the leader or partition the network — the cluster recovers through election and replication. Select any node to stop or start it.</p>
       </div>
       <div class="stat-chips" id="statChips">
         <span class="chip" id="aliveChip">Alive: —</span>
@@ -71,11 +71,12 @@
     </div>
 
     <div class="stage" id="stage">
-      <div class="zone zone-minority" aria-hidden="true"><span>Minority · [A, B] · sirf 2</span></div>
-      <div class="zone zone-majority" aria-hidden="true"><span>Majority · [C, D, E] · 3</span></div>
+      <div class="zone zone-minority" aria-hidden="true"><span>Minority · [A, B] · 2 nodes</span></div>
+      <div class="zone zone-majority" aria-hidden="true"><span>Majority · [C, D, E] · 3 nodes</span></div>
       <div class="partition-line" aria-hidden="true"></div>
       <svg id="wires" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
-      <div class="partition-banner" id="partitionBanner">✂ NETWORK KATA HUA — [A, B] | [C, D, E]</div>
+      <canvas id="replicationCanvas" aria-hidden="true"></canvas>
+      <div class="partition-banner" id="partitionBanner">✂ NETWORK PARTITIONED — [A, B] | [C, D, E]</div>
       <!-- node buttons are created by app.js -->
     </div>
 
@@ -85,21 +86,22 @@
       <span><i class="sw gold"></i> Leader</span>
       <span><i class="sw violet"></i> Candidate</span>
       <span><i class="sw grey"></i> Follower</span>
-      <span><i class="sw red"></i> Band hai</span>
+      <span><i class="sw red"></i> Down</span>
       <span class="legend-note">
-        <i class="dot-sw gold"></i> AppendEntries (data)
+        <i class="dot-sw gold"></i> AppendEntries (replication)
         <i class="dot-sw violet"></i> RequestVote
-        <i class="dot-sw green"></i> Vote / ack jawab
+        <i class="dot-sw green"></i> Vote / acknowledgement
       </span>
     </div>
   </section>
 
   <aside class="side">
     <section class="panel" aria-labelledby="writeHeading">
-      <h3 id="writeHeading">✍ Data likho</h3>
+      <h3 id="writeHeading">Write Data</h3>
       <p class="hint">
-        Data majority (3/5) copies par pahunchne ke baad hi pakka save (commit) hota hai.
-        <em>Via node</em> badal kar follower ya minority node se likh kar dekho — asli rejection milega.
+        A write is committed only after it is replicated to a majority of nodes (3 of 5).
+        Change <em>Via node</em> to submit through a follower or a minority-side node and
+        observe the actual rejection response.
       </p>
       <div class="write-row">
         <label class="field grow">
@@ -114,7 +116,7 @@
       </div>
       <div class="write-row">
         <label class="field grow">
-          <span>Kis node ke through bhejun? (via)</span>
+          <span>Submit via node</span>
           <select id="viaSelect">
             <option value="auto">Auto — current leader</option>
             <option value="0">Node A</option>
@@ -124,30 +126,31 @@
             <option value="4">Node E</option>
           </select>
         </label>
-        <button id="writeBtn" class="btn primary write-btn">Likho</button>
+        <button id="writeBtn" class="btn primary write-btn">Write</button>
       </div>
       <div class="result" id="writeResult" role="status" aria-live="polite"></div>
     </section>
 
     <section class="panel" aria-labelledby="chaosHeading">
-      <h3 id="chaosHeading">💥 Chaos controls</h3>
+      <h3 id="chaosHeading">Fault Injection</h3>
       <div class="btn-grid">
-        <button id="killLeaderBtn" class="btn danger">💀 Leader band karo</button>
-        <button id="partitionBtn" class="btn">✂ Network kaato (2 | 3)</button>
-        <button id="healBtn" class="btn">🔧 Sab theek karo (heal)</button>
-        <button id="resetBtn" class="btn ghost">↺ Reset</button>
+        <button id="killLeaderBtn" class="btn danger">Stop Leader</button>
+        <button id="partitionBtn" class="btn">✂ Partition Network (2 | 3)</button>
+        <button id="healBtn" class="btn">Heal Cluster</button>
+        <button id="resetBtn" class="btn ghost">↺ Reset Cluster</button>
       </div>
       <div class="result" id="chaosResult" role="status" aria-live="polite"></div>
       <p class="hint">
-        Node par tap = band / chalu. 3 servers band karoge to majority nahi banegi aur write
-        reject hoga — yahi safety hai, sir. Galat data save hone se behtar hai data ruk jaye.
+        Selecting a node stops or starts it. If three nodes are down, no majority can form
+        and writes are rejected — this is the safety property: the cluster refuses writes
+        rather than risk committing divergent data.
       </p>
     </section>
 
     <section class="panel grow" aria-labelledby="eventsHeading">
-      <h3 id="eventsHeading">📜 Kya ho raha hai <span class="live-tag" id="eventsLiveTag">live</span></h3>
+      <h3 id="eventsHeading">Event Timeline <span class="live-tag" id="eventsLiveTag">live</span></h3>
       <div class="events" id="events">
-        <div class="event muted-event">Backend se judne ka wait kar raha hun…</div>
+        <div class="event muted-event">Waiting to connect to the cluster service…</div>
       </div>
     </section>
   </aside>
@@ -156,20 +159,21 @@
 <section class="logs" id="logsSection" aria-labelledby="logsHeading">
   <div class="logs-head">
     <div>
-      <h2 id="logsHeading">Har server ki copy (log)</h2>
+      <h2 id="logsHeading">Replicated Log — Per-Node View</h2>
       <p class="hint">
-        <span class="pill committed-pill">committed</span> = pakka save ·
-        <span class="pill pending-pill">pending</span> = abhi pakka nahi.
-        Commit line ke upar wala data kabhi nahi badlega. Sab copies ek jaisi honi chahiye — yahi consistency hai.
+        <span class="pill committed-pill">committed</span> = replicated to a majority and durable ·
+        <span class="pill pending-pill">pending</span> = not yet committed.
+        Entries at or below the commit index never change. All replicas should converge
+        to identical logs — this is replica consistency.
       </p>
     </div>
-    <div class="consistency-badge" id="consistencyBadge" role="status">Copies: —</div>
+    <div class="consistency-badge" id="consistencyBadge" role="status">Log consistency: —</div>
   </div>
   <div class="log-grid" id="logGrid"></div>
 </section>
 
 <footer>
-  <p>Quorum · Raft consensus, scratch se Java mein · Leader mare to system khud sambhal le, network kate to data galat na ho.</p>
+  <p>Quorum · Distributed Consensus Lab · Raft consensus implemented from scratch in Java — leader failure is tolerated through election, and partitions preserve safety by rejecting minority writes.</p>
   <p class="api-line" id="apiLine"></p>
 </footer>
 
