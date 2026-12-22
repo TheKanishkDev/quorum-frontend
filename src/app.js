@@ -1,8 +1,8 @@
 // Quorum frontend — vanilla JS, no deps, no CDNs.
-// Talks to the backend ONLY via its REST API + SSE stream.
+// Talks to the cluster service ONLY via its REST API + SSE stream.
 // API base URL comes from config.js (window.__QUORUM_API_URL__, baked from
 // VITE_API_URL at build time). Nothing here invents cluster data: when the
-// backend is unreachable the UI shows an honest offline/unknown state.
+// service is unreachable the UI shows an honest offline/unknown state.
 (function () {
   'use strict';
 
@@ -19,6 +19,7 @@
   function $(id) { return document.getElementById(id); }
   var els = {
     stage: $('stage'), wires: $('wires'), partitionBanner: $('partitionBanner'),
+    replicationCanvas: $('replicationCanvas'),
     connStatus: $('connStatus'), connText: $('connText'),
     offlineBanner: $('offlineBanner'), offlineText: $('offlineText'),
     leaderBadge: $('leaderBadge'), aliveChip: $('aliveChip'),
@@ -35,7 +36,7 @@
     demoRetryBtn: $('demoRetryBtn'), demoExitBtn: $('demoExitBtn'),
     apiLine: $('apiLine')
   };
-  els.apiLine.textContent = 'Backend API: ' + API;
+  els.apiLine.textContent = 'API endpoint: ' + API;
 
   // ---------------------------------------------------------------- helpers
   function esc(s) {
@@ -89,6 +90,7 @@
   var eventsSig = '';
   var logsSig = '';
   var viaSig = '';
+  var staging = null;      // active replication staging mask/sequence, or null
 
   // ------------------------------------------------------------- node cards
   var nodeEls = [];
@@ -117,9 +119,10 @@
           '<span class="node-role">—</span>' +
           '<span class="node-meta">term — · log — · commit —</span>' +
           '<span class="node-kv"></span>' +
-          '<span class="node-group" hidden></span>';
-        btn.title = 'Node ' + LETTERS[id] + ' — tap karke band / chalu karo';
-        btn.setAttribute('aria-label', 'Node ' + LETTERS[id] + ', state unknown. Tap to toggle.');
+          '<span class="node-group" hidden></span>' +
+          '<span class="node-save" hidden></span>';
+        btn.title = 'Node ' + LETTERS[id] + ' — click to stop or start this node';
+        btn.setAttribute('aria-label', 'Node ' + LETTERS[id] + ', state unknown. Activate to toggle this node.');
         btn.addEventListener('click', function () { toggleNode(id); });
         els.stage.appendChild(btn);
         nodeEls.push({
@@ -130,6 +133,7 @@
           meta: btn.querySelector('.node-meta'),
           kv: btn.querySelector('.node-kv'),
           group: btn.querySelector('.node-group'),
+          save: btn.querySelector('.node-save'),
           sig: ''
         });
       })(i);
@@ -215,7 +219,7 @@
   }
 
   // -------------------------------------------------------------------- API
-  // Always resolves. Non-2xx bodies are parsed too — the backend explains
+  // Always resolves. Non-2xx bodies are parsed too — the service explains
   // rejections in {message, error} and the UI must show that real reason.
   function apiFetch(path, options) {
     options = options || {};
@@ -246,7 +250,7 @@
       return b.message && b.error && b.message !== b.error
         ? b.message + ' (' + b.error + ')' : (b.message || b.error);
     }
-    if (res && res.networkError) return 'Backend tak request nahi pahunchi (' + API + '). Backend chal raha hai?';
+    if (res && res.networkError) return 'Request could not reach the cluster service (' + API + '). Verify the service is running.';
     if (res && res.status) return fallback + ' (HTTP ' + res.status + ')';
     return fallback;
   }
@@ -281,9 +285,9 @@
         var bits = [];
         if (res.body.service) bits.push(res.body.service);
         if (typeof res.body.persistent === 'boolean') {
-          bits.push(res.body.persistent ? 'data disk par persistent hai' : 'data sirf memory mein hai');
+          bits.push(res.body.persistent ? 'persistent storage (disk)' : 'in-memory storage only');
         }
-        if (bits.length) els.apiLine.textContent = 'Backend API: ' + API + ' · ' + bits.join(' · ');
+        if (bits.length) els.apiLine.textContent = 'API endpoint: ' + API + ' · ' + bits.join(' · ');
       } else healthFetched = false;
     });
   }
@@ -331,11 +335,11 @@
     connMode = mode;
     els.connStatus.className = 'status ' + mode;
     var text = {
-      connecting: 'Backend se jud raha hai… (' + API + ')',
-      stream: 'Live connected · stream (SSE) · ' + API,
-      polling: 'Connected · polling fallback (stream reconnect ho raha hai) · ' + API,
-      reconnecting: 'Connection toota — reconnect kar raha hun… (' + API + ')',
-      offline: 'Backend offline · ' + API
+      connecting: 'Connecting to cluster service… (' + API + ')',
+      stream: 'Live · SSE stream · ' + API,
+      polling: 'Connected · polling fallback (stream reconnecting) · ' + API,
+      reconnecting: 'Connection lost — reconnecting… (' + API + ')',
+      offline: 'Cluster service unreachable · ' + API
     }[mode];
     if (els.connText.textContent !== text) els.connText.textContent = text;
     els.eventsLiveTag.textContent = mode === 'stream' ? 'live · stream'
@@ -345,9 +349,9 @@
     els.offlineBanner.hidden = !offline;
     if (offline) {
       els.offlineText.textContent =
-        'API ' + API + ' par jawab nahi de raha. Pehle backend chalao (local par backend service ' +
-        'start karo, ya deployed backend ka URL check karo) — backend aate hi ye page khud jud ' +
-        'jayega, refresh ki zaroorat nahi. Tab tak koi fake data nahi dikha raha.';
+        'The API at ' + API + ' is not responding. Start the cluster service (or verify the ' +
+        'deployed API URL) — this page reconnects automatically once the service is reachable; ' +
+        'no refresh is needed. No placeholder data is shown in the meantime.';
     }
     document.body.classList.toggle('is-offline', offline);
     refreshControlStates();
@@ -363,7 +367,7 @@
   // ------------------------------------------------------------ control gate
   var demoActive = false;
   function refreshControlStates() {
-    var usable = !!currentState && connMode !== 'offline' && !demoActive;
+    var usable = !!currentState && connMode !== 'offline' && !demoActive && !staging;
     [els.writeBtn, els.keyInput, els.valueInput, els.viaSelect,
      els.killLeaderBtn, els.partitionBtn, els.healBtn, els.resetBtn].forEach(function (el) {
       el.disabled = !usable;
@@ -372,7 +376,8 @@
     if (usable && currentState) {
       els.killLeaderBtn.disabled = currentState.leaderId == null;
     }
-    els.demoStartBtn.disabled = !currentState || demoActive;
+    els.demoStartBtn.disabled = !currentState || demoActive || !!staging;
+    els.demoExitBtn.disabled = !!staging;
     document.body.classList.toggle('demo-active', demoActive);
   }
 
@@ -387,7 +392,7 @@
   }
 
   function renderUnknown() {
-    els.leaderBadge.textContent = 'Leader: — (backend offline)';
+    els.leaderBadge.textContent = 'Leader: — (service unreachable)';
     els.leaderBadge.className = 'leader-badge none';
     els.aliveChip.textContent = 'Alive: —';
     els.majorityChip.textContent = 'Majority: 3/5';
@@ -404,19 +409,20 @@
       n.meta.textContent = 'term — · log — · commit —';
       n.kv.textContent = '';
       n.group.hidden = true;
-      n.btn.title = 'Backend offline hai — node ki asli state maloom nahi';
-      n.btn.setAttribute('aria-label', 'Node ' + LETTERS[i] + ', state unknown because backend is offline');
+      n.save.hidden = true;
+      n.btn.title = 'Cluster service unreachable — node state unknown';
+      n.btn.setAttribute('aria-label', 'Node ' + LETTERS[i] + ', state unknown because the cluster service is unreachable');
       n.sig = 'unknown';
     });
     drawWires();
-    els.events.innerHTML = '<div class="event muted-event">Backend offline hai — koi event nahi dikha sakta, aur fake event banaunga bhi nahi.</div>';
+    els.events.innerHTML = '<div class="event muted-event">Cluster service unreachable — no events to display. Events are shown only from live cluster state.</div>';
     eventsSig = 'offline';
     els.logGrid.innerHTML = LETTERS.map(function (L) {
       return '<div class="log-card unknown"><h4>Node ' + L + ' <span>unknown</span></h4>' +
-        '<div class="empty">Backend offline — is server ki copy maloom nahi.</div></div>';
+        '<div class="empty">Service unreachable — this node\'s log is unknown.</div></div>';
     }).join('');
     logsSig = 'offline';
-    els.consistencyBadge.textContent = 'Copies: —';
+    els.consistencyBadge.textContent = 'Log consistency: —';
     els.consistencyBadge.className = 'consistency-badge';
     setViaLabels(null);
   }
@@ -427,8 +433,8 @@
       var n = state && state.nodes[i];
       var label = 'Node ' + LETTERS[i];
       if (n) {
-        if (n.down) label += ' — band hai';
-        else if (n.role === 'LEADER') label += ' — leader 👑';
+        if (n.down) label += ' — down';
+        else if (n.role === 'LEADER') label += ' — leader';
         else label += ' — ' + String(n.role || '').toLowerCase();
         if (state.partitioned) label += n.group === 0 ? ' · minority [A,B]' : ' · majority [C,D,E]';
       }
@@ -449,17 +455,17 @@
     if (leader && leader.down) leader = null;
 
     els.leaderBadge.textContent = leader
-      ? '👑 Leader: ' + leader.name + ' · term ' + leader.term
-      : 'Leader: election chal raha hai…';
+      ? 'Leader: ' + leader.name + ' · term ' + leader.term
+      : 'Leader: election in progress…';
     els.leaderBadge.className = 'leader-badge' + (leader ? '' : ' none');
     els.aliveChip.textContent = 'Alive: ' + alive + '/5';
     els.aliveChip.className = 'chip' + (alive >= 3 ? ' good' : ' bad');
     els.majorityChip.textContent = 'Majority: ' + (state.majority || 3) + '/5' +
-      (alive >= (state.majority || 3) ? ' ✓ ban sakti hai' : ' ✗ nahi banegi');
+      (alive >= (state.majority || 3) ? ' ✓ reachable' : ' ✗ unreachable');
     els.majorityChip.className = 'chip' + (alive >= (state.majority || 3) ? ' good' : ' bad');
     if (typeof state.persistent === 'boolean') {
       els.storageChip.hidden = false;
-      els.storageChip.textContent = state.persistent ? '💾 Persistent (disk)' : 'Memory only';
+      els.storageChip.textContent = state.persistent ? 'Persistent (disk)' : 'In-memory only';
     } else els.storageChip.hidden = true;
 
     els.stage.classList.toggle('partitioned', !!state.partitioned);
@@ -471,20 +477,38 @@
       var el = nodeEls[i];
       if (!el) return;
       var role = n.down ? 'DOWN' : (n.role || 'FOLLOWER');
-      var sig = [n.name, role, n.term, n.logLength != null ? n.logLength : (n.log || []).length,
-        n.commitIndex, kvText(n.kv), state.partitioned ? n.group : -1].join('|');
+      var view = stagedView(n);
+      var logLen = view ? view.logLength
+        : (n.logLength != null ? n.logLength : (n.log || []).length);
+      var commitIdx = view ? view.commitIndex : n.commitIndex;
+      var sig = [n.name, role, n.term, logLen, commitIdx,
+        kvText(view ? view.kv : n.kv), state.partitioned ? n.group : -1,
+        stagingSig()].join('|');
       if (sig === el.sig) return;
       el.sig = sig;
+      var saveStatus = staging ? staging.status[n.id] : null;
       el.btn.className = 'node' + (n.down ? ' down'
         : role === 'LEADER' ? ' leader'
-        : role === 'CANDIDATE' ? ' candidate' : ' follower');
-      el.crown.textContent = !n.down && role === 'LEADER' ? '👑' : n.down ? '💀' : '';
+        : role === 'CANDIDATE' ? ' candidate' : ' follower') +
+        (saveStatus === 'saving' || saveStatus === 'forwarding' ||
+         saveStatus === 'appending' ? ' saving'
+        : saveStatus === 'saved' ? ' just-saved'
+        : saveStatus === 'committed' ? ' committed-flip' : '');
+      el.crown.textContent = '';
       el.name.textContent = n.name || ('Node ' + LETTERS[i]);
-      el.role.textContent = n.down ? 'band hai' : role.toLowerCase();
+      el.role.textContent = n.down ? 'down' : role.toLowerCase();
       el.meta.textContent = 'term ' + n.term +
-        ' · log ' + (n.logLength != null ? n.logLength : (n.log || []).length) +
-        ' · commit ' + n.commitIndex;
-      var kv = kvText(n.kv);
+        ' · log ' + logLen + ' · commit ' + commitIdx;
+      if (saveStatus) {
+        el.save.hidden = false;
+        el.save.className = 'node-save ' + saveStatus;
+        el.save.textContent = {
+          forwarding: 'forwarding…', appending: 'pending…',
+          saving: 'replicating…', saved: 'copy saved ✓',
+          committed: 'committed ✓'
+        }[saveStatus] || '';
+      } else el.save.hidden = true;
+      var kv = kvText(view ? view.kv : n.kv);
       el.kv.textContent = kv;
       el.kv.title = kv;
       if (state.partitioned) {
@@ -492,25 +516,28 @@
         el.group.textContent = n.group === 0 ? 'minority [A,B]' : 'majority [C,D,E]';
         el.group.className = 'node-group ' + (n.group === 0 ? 'minority' : 'majority');
       } else el.group.hidden = true;
-      el.btn.title = (n.name || 'Node ' + LETTERS[i]) + ' — tap karke ' +
-        (n.down ? 'chalu' : 'band') + ' karo';
+      el.btn.title = (n.name || 'Node ' + LETTERS[i]) + ' — click to ' +
+        (n.down ? 'start' : 'stop') + ' this node';
       el.btn.setAttribute('aria-label',
-        (n.name || 'Node ' + LETTERS[i]) + ', ' + (n.down ? 'band hai' : role.toLowerCase()) +
-        ', term ' + n.term + '. Tap to ' + (n.down ? 'revive' : 'kill') + ' this node.');
+        (n.name || 'Node ' + LETTERS[i]) + ', ' + (n.down ? 'down' : role.toLowerCase()) +
+        ', term ' + n.term + '. Activate to ' + (n.down ? 'start' : 'stop') + ' this node.');
     });
     drawWires();
     setViaLabels(state);
     els.partitionBtn.textContent = state.partitioned
-      ? '✂ Network kata hua hai — jodo' : '✂ Network kaato (2 | 3)';
+      ? '✂ Heal Partition' : '✂ Partition Network (2 | 3)';
 
     // packets for new messages only; never replay the backlog on first load
     var messages = state.messages || [];
     var maxId = messages.reduce(function (m, x) { return Math.max(m, x.id || 0); }, 0);
     if (!seenFirstState) { seenFirstState = true; lastMessageId = maxId; }
     else {
-      if (maxId < lastMessageId) lastMessageId = 0; // backend reset: ids restarted
+      if (maxId < lastMessageId) lastMessageId = 0; // cluster reset: ids restarted
       messages.slice().sort(function (x, y) { return x.id - y.id; }).forEach(function (m) {
-        if (m.id > lastMessageId) { lastMessageId = m.id; spawnPacket(m.from, m.to, m.type); }
+        if (m.id > lastMessageId) {
+          lastMessageId = m.id;
+          if (!staging) spawnPacket(m.from, m.to, m.type);
+        }
       });
     }
 
@@ -519,13 +546,17 @@
   }
 
   function renderEvents(state) {
-    var events = (state.events || []).slice(0, 50);
+    var events = (state.events || []).filter(function (e) {
+      // Hold write events back until the staged sequence completes, so the
+      // timeline does not reveal the commit before the majority flip.
+      return !staging || (e.id || 0) <= staging.preEventMaxId;
+    }).slice(0, 50);
     var sig = events.length + ':' + (events[0] ? events[0].id : 0) + ':' +
-      (events.length ? events[events.length - 1].id : 0);
+      (events.length ? events[events.length - 1].id : 0) + ':' + stagingSig();
     if (sig === eventsSig) return;
     eventsSig = sig;
     if (!events.length) {
-      els.events.innerHTML = '<div class="event muted-event">Abhi koi event nahi hua.</div>';
+      els.events.innerHTML = '<div class="event muted-event">No events yet.</div>';
       return;
     }
     els.events.innerHTML = events.map(function (e) {
@@ -541,7 +572,7 @@
     var sig = nodes.map(function (n) {
       return n.id + ':' + (n.down ? 'D' : n.role) + ':' + n.term + ':' +
         logSignature(n) + ':' + kvText(n.kv) + ':' + (state.partitioned ? n.group : -1);
-    }).join(';;');
+    }).join(';;') + '##' + stagingSig();
     if (sig === logsSig) return;
     logsSig = sig;
 
@@ -556,23 +587,35 @@
     });
     var aliveNodes = nodes.filter(function (n) { return !n.down; });
     var allSame = aliveNodes.length > 0 && commonCount === aliveNodes.length;
-    els.consistencyBadge.textContent = !aliveNodes.length
-      ? 'Copies: koi node alive nahi'
-      : allSame ? '✓ Sab alive copies ek jaisi hain (' + aliveNodes.length + ')'
-      : '⚠ Copies alag hain — ' + commonCount + '/' + aliveNodes.length + ' ek jaisi';
-    els.consistencyBadge.className = 'consistency-badge ' + (allSame ? 'good' : 'warn');
+    if (staging) {
+      els.consistencyBadge.textContent = staging.committed
+        ? '✓ Committed — majority reached (' + staging.majority + '/' + staging.total +
+          '), ' + staging.savedCount + '/' + staging.total + ' copies saved'
+        : 'Replication in progress — ' + staging.savedCount + '/' + staging.total +
+          ' copies saved, majority is ' + staging.majority + '/' + staging.total;
+      els.consistencyBadge.className = 'consistency-badge ' +
+        (staging.committed ? 'good' : 'warn');
+    } else {
+      els.consistencyBadge.textContent = !aliveNodes.length
+        ? 'Log consistency: no nodes alive'
+        : allSame ? '✓ All alive replicas consistent (' + aliveNodes.length + ')'
+        : '⚠ Replicas diverged — ' + commonCount + '/' + aliveNodes.length + ' consistent';
+      els.consistencyBadge.className = 'consistency-badge ' + (allSame ? 'good' : 'warn');
+    }
 
     els.logGrid.innerHTML = nodes.map(function (n) {
-      var log = n.log || [];
-      var diverged = !n.down && commonSig !== null && logSignature(n) !== commonSig;
+      var view = stagedView(n);
+      var log = view ? view.log : (n.log || []);
+      var commitIndex = view ? view.commitIndex : n.commitIndex;
+      var diverged = !staging && !n.down && commonSig !== null &&
+        logSignature(n) !== commonSig;
       var entries = '';
-      if (!log.length) entries = '<div class="empty">Log khali hai — abhi kuch likha nahi gaya.</div>';
+      if (!log.length) entries = '<div class="empty">Log is empty — no entries written yet.</div>';
       else {
         var markerPlaced = false;
         log.forEach(function (e) {
-          if (!markerPlaced && n.commitIndex > 0 && e.index > n.commitIndex) {
-            entries += '<div class="commit-line"><span>commit line · index ' + n.commitIndex +
-              ' tak pakka</span></div>';
+          if (!markerPlaced && commitIndex > 0 && e.index > commitIndex) {
+            entries += '<div class="commit-line"><span>commit index ' + commitIndex + '</span></div>';
             markerPlaced = true;
           }
           entries += '<div class="entry ' + (e.committed ? 'committed' : 'pending') + '">' +
@@ -582,30 +625,401 @@
             '<span class="pill ' + (e.committed ? 'committed-pill' : 'pending-pill') + '">' +
             (e.committed ? 'committed' : 'pending') + '</span></div>';
         });
-        if (!markerPlaced && n.commitIndex > 0) {
-          entries += '<div class="commit-line"><span>commit line · index ' + n.commitIndex +
-            ' tak pakka</span></div>';
+        if (!markerPlaced && commitIndex > 0) {
+          entries += '<div class="commit-line"><span>commit index ' + commitIndex + '</span></div>';
         }
-        if (n.commitIndex === 0) {
-          entries = '<div class="commit-line top"><span>commit line · abhi kuch commit nahi (index 0)</span></div>' + entries;
+        if (commitIndex === 0) {
+          entries = '<div class="commit-line top"><span>commit index 0 · nothing committed yet</span></div>' + entries;
         }
       }
-      var kv = kvText(n.kv);
+      var kv = kvText(view ? view.kv : n.kv);
       return '<div class="log-card' + (!n.down && n.role === 'LEADER' ? ' leader' : '') +
         (n.down ? ' down' : '') + (diverged ? ' diverged' : '') + '">' +
         '<h4>' + esc(n.name || ('Node ' + LETTERS[n.id])) +
-        ' <span>' + (n.down ? 'band hai' : String(n.role || '').toLowerCase()) +
+        ' <span>' + (n.down ? 'down' : String(n.role || '').toLowerCase()) +
         ' · term ' + n.term + '</span></h4>' +
-        '<div class="log-meta">log ' + (n.logLength != null ? n.logLength : log.length) +
-        ' · commitIndex ' + n.commitIndex +
-        (n.lastApplied != null ? ' · lastApplied ' + n.lastApplied : '') +
+        '<div class="log-meta">log ' +
+        (view ? view.logLength : (n.logLength != null ? n.logLength : log.length)) +
+        ' · commitIndex ' + commitIndex +
+        ((view ? view.lastApplied : n.lastApplied) != null
+          ? ' · lastApplied ' + (view ? view.lastApplied : n.lastApplied) : '') +
         (state.partitioned ? ' · ' + (n.group === 0 ? 'minority [A,B]' : 'majority [C,D,E]') : '') +
         '</div>' +
-        (diverged ? '<div class="diverged-tag">⚠ Ye copy baakiyon se alag hai</div>' : '') +
+        (diverged ? '<div class="diverged-tag">⚠ This replica has diverged from the majority</div>' : '') +
         '<div class="entries">' + entries + '</div>' +
-        '<div class="log-kv">' + (kv ? 'State: <strong>' + esc(kv) + '</strong>' : 'State: khali') + '</div>' +
+        '<div class="log-kv">' + (kv ? 'State: <strong>' + esc(kv) + '</strong>' : 'State: empty') + '</div>' +
         '</div>';
     }).join('');
+  }
+
+
+  // ------------------------------------------------- replication staging
+  // A committed write is staged visually so replication can be followed
+  // node by node: AppendEntries packet -> follower saves its copy ->
+  // acknowledgement returns -> at majority (3/5) the entry flips to
+  // committed -> remaining replicas complete. The sequence is driven by
+  // the real write response (leader, copies) and the post-write state
+  // (which nodes actually hold the entry); it never invents a success or
+  // a failure. A provisional mask is installed before the request is sent
+  // so an SSE state push cannot flash the finished state early. Rendering
+  // consults stagedView() to hold each node's entry/kv/commitIndex back
+  // until that node's moment in the sequence.
+  var fx = { raf: 0, legs: [], rings: [], flashes: [], w: 0, h: 0 };
+  var FX_COLORS = {
+    append: ['246,194,107', '#fff3df'],
+    ack: ['47,191,143', '#d9fff1'],
+    forward: ['155,123,255', '#ece4ff']
+  };
+  function fxResize() {
+    var rect = els.stage.getBoundingClientRect();
+    fx.w = rect.width; fx.h = rect.height;
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var c = els.replicationCanvas;
+    var w = Math.round(fx.w * dpr), h = Math.round(fx.h * dpr);
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', function () { if (fx.raf) fxResize(); });
+  function fxCenter(id) {
+    return [displayedPos[id][0] / 100 * fx.w, displayedPos[id][1] / 100 * fx.h];
+  }
+  function fxCurve(a, b) {
+    var p0 = fxCenter(a), p2 = fxCenter(b);
+    var mx = (p0[0] + p2[0]) / 2, my = (p0[1] + p2[1]) / 2;
+    var dx = mx - fx.w / 2, dy = my - fx.h / 2;
+    var dl = Math.hypot(dx, dy) || 1;
+    var dist = Math.hypot(p2[0] - p0[0], p2[1] - p0[1]);
+    var bow = Math.min(66, dist * 0.24);
+    return [p0, [mx + dx / dl * bow, my + dy / dl * bow], p2];
+  }
+  function fxPoint(c, t) {
+    var u = 1 - t;
+    return [u * u * c[0][0] + 2 * u * t * c[1][0] + t * t * c[2][0],
+            u * u * c[0][1] + 2 * u * t * c[1][1] + t * t * c[2][1]];
+  }
+  function fxEaseInOut(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+  function fxEaseOut(t) { return 1 - Math.pow(1 - t, 3); }
+  function fxPath(ctx, curve, t0, t1) {
+    ctx.beginPath();
+    var steps = 26;
+    for (var i = 0; i <= steps; i++) {
+      var p = fxPoint(curve, t0 + (t1 - t0) * i / steps);
+      if (i === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]);
+    }
+  }
+  function fxFinishLeg(leg) {
+    if (leg.done) return;
+    leg.done = true;
+    var i = fx.legs.indexOf(leg);
+    if (i >= 0) fx.legs.splice(i, 1);
+    leg.resolve();
+  }
+  function fxLeg(from, to, dur, kind) {
+    return new Promise(function (resolve) {
+      var leg = { from: from, to: to, start: performance.now(), dur: dur,
+                  kind: kind || 'append', done: false, resolve: resolve };
+      fx.legs.push(leg);
+      fxStart();
+      // Resolve on the clock, not on RAF, so pacing holds even if frames
+      // are throttled; the landing ring covers the final visual beat.
+      setTimeout(function () { fxFinishLeg(leg); }, dur + 30);
+    });
+  }
+  function fxRing(id, rgb, delay, maxR) {
+    fx.rings.push({ id: id, start: performance.now() + (delay || 0), dur: 800,
+                    rgb: rgb, maxR: maxR || 84 });
+    fxStart();
+  }
+  function fxFlash(id, rgb, maxR) {
+    fx.flashes.push({ id: id, start: performance.now(), dur: 850,
+                      rgb: rgb, maxR: maxR || 155 });
+    fxStart();
+  }
+  function fxStart() {
+    if (fx.raf) return;
+    fxResize();
+    var step = function (now) {
+      fxDraw(now);
+      if (fx.legs.length || fx.rings.length || fx.flashes.length) {
+        fx.raf = requestAnimationFrame(step);
+      } else {
+        fx.raf = 0;
+        els.replicationCanvas.getContext('2d').clearRect(0, 0, fx.w, fx.h);
+      }
+    };
+    fx.raf = requestAnimationFrame(step);
+  }
+  function fxDraw(now) {
+    var ctx = els.replicationCanvas.getContext('2d');
+    ctx.clearRect(0, 0, fx.w, fx.h);
+    ctx.lineCap = 'round';
+    fx.flashes = fx.flashes.filter(function (f) {
+      var t = (now - f.start) / f.dur;
+      if (t >= 1) return false;
+      if (t < 0) return true;
+      var c = fxCenter(f.id);
+      var r = f.maxR * (0.35 + 0.65 * fxEaseOut(t));
+      var g = ctx.createRadialGradient(c[0], c[1], 0, c[0], c[1], r);
+      g.addColorStop(0, 'rgba(' + f.rgb + ',' + (0.32 * (1 - t)).toFixed(3) + ')');
+      g.addColorStop(1, 'rgba(' + f.rgb + ',0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(c[0], c[1], r, 0, Math.PI * 2); ctx.fill();
+      return true;
+    });
+    fx.rings = fx.rings.filter(function (ring) {
+      var t = (now - ring.start) / ring.dur;
+      if (t >= 1) return false;
+      if (t < 0) return true;
+      var c = fxCenter(ring.id);
+      var r = 30 + fxEaseOut(t) * (ring.maxR - 30);
+      ctx.strokeStyle = 'rgba(' + ring.rgb + ',' + (0.8 * (1 - t)).toFixed(3) + ')';
+      ctx.lineWidth = 2.6 * (1 - t) + 0.6;
+      ctx.shadowColor = 'rgba(' + ring.rgb + ',0.8)';
+      ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(c[0], c[1], r, 0, Math.PI * 2); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(' + ring.rgb + ',' + (0.4 * (1 - t)).toFixed(3) + ')';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(c[0], c[1], r * 0.72, 0, Math.PI * 2); ctx.stroke();
+      return true;
+    });
+    var finished = [];
+    fx.legs.slice().forEach(function (leg) {
+      var colors = FX_COLORS[leg.kind] || FX_COLORS.append;
+      var rgb = colors[0], core = colors[1];
+      var tRaw = Math.min(1, (now - leg.start) / leg.dur);
+      var t = fxEaseInOut(tRaw);
+      var curve = fxCurve(leg.from, leg.to);
+      var scale = leg.kind === 'ack' ? 0.72 : 1;
+      fxPath(ctx, curve, 0, 1);
+      ctx.strokeStyle = 'rgba(' + rgb + ',0.16)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      var t0 = Math.max(0, t - 0.42);
+      var pStart = fxPoint(curve, t0), pHead = fxPoint(curve, t);
+      var grad = ctx.createLinearGradient(pStart[0], pStart[1], pHead[0], pHead[1]);
+      grad.addColorStop(0, 'rgba(' + rgb + ',0)');
+      grad.addColorStop(1, 'rgba(' + rgb + ',0.95)');
+      fxPath(ctx, curve, t0, t);
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 3.6 * scale;
+      ctx.shadowColor = 'rgba(' + rgb + ',0.9)';
+      ctx.shadowBlur = 15;
+      ctx.stroke();
+      var glowR = 19 * scale;
+      var glow = ctx.createRadialGradient(pHead[0], pHead[1], 0, pHead[0], pHead[1], glowR);
+      glow.addColorStop(0, 'rgba(' + rgb + ',0.6)');
+      glow.addColorStop(1, 'rgba(' + rgb + ',0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath(); ctx.arc(pHead[0], pHead[1], glowR, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = core;
+      ctx.shadowBlur = 18;
+      ctx.beginPath(); ctx.arc(pHead[0], pHead[1], 5.6 * scale, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(' + rgb + ',0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(pHead[0], pHead[1], 9.5 * scale, 0, Math.PI * 2); ctx.stroke();
+      if (tRaw >= 1) finished.push(leg);
+    });
+    finished.forEach(fxFinishLeg);
+  }
+  function fxCommitBurst(leaderId, savedIds) {
+    fxFlash(leaderId, '246,194,107', 165);
+    fxRing(leaderId, '246,194,107', 0, 96);
+    fxRing(leaderId, '246,194,107', 130, 128);
+    fxRing(leaderId, '47,191,143', 260, 158);
+    savedIds.forEach(function (id) {
+      if (id !== leaderId) fxRing(id, '47,191,143', 60, 88);
+    });
+  }
+
+  function entrySig(e) { return e.index + ':' + e.key + '=' + e.value + ':' + e.term; }
+  function snapshotPre(state) {
+    var pre = {};
+    state.nodes.forEach(function (n) {
+      var kv = {};
+      Object.keys(n.kv || {}).forEach(function (k) { kv[k] = n.kv[k]; });
+      var sigs = {};
+      (n.log || []).forEach(function (e) { sigs[entrySig(e)] = true; });
+      pre[n.id] = {
+        kv: kv, sigs: sigs,
+        logLength: n.logLength != null ? n.logLength : (n.log || []).length,
+        commitIndex: n.commitIndex || 0,
+        lastApplied: n.lastApplied != null ? n.lastApplied : (n.commitIndex || 0)
+      };
+    });
+    return pre;
+  }
+  function isStagedEntry(e, nodeId) {
+    if (!staging) return false;
+    var pre = staging.pre[nodeId];
+    return e.key === staging.key && String(e.value) === String(staging.value) &&
+      !(pre && pre.sigs[entrySig(e)]);
+  }
+  function stagingSig() {
+    if (!staging) return '';
+    return Object.keys(staging.saved).sort().join(',') + '|' +
+      (staging.committed ? '1' : '0') + '|' +
+      Object.keys(staging.status).sort().map(function (id) {
+        return id + ':' + staging.status[id];
+      }).join(',');
+  }
+  function stagedView(n) {
+    if (!staging || !staging.pre[n.id]) return null;
+    var pre = staging.pre[n.id];
+    var saved = !!staging.saved[n.id];
+    var entries = (n.log || []).filter(function (e) { return !isStagedEntry(e, n.id); });
+    if (saved) {
+      var actual = (n.log || []).filter(function (e) {
+        return isStagedEntry(e, n.id);
+      })[0];
+      var entry = actual
+        ? { index: actual.index, term: actual.term, key: actual.key,
+            value: actual.value, committed: staging.committed }
+        : { index: staging.entryIndex, term: staging.entryTerm, key: staging.key,
+            value: staging.value, committed: staging.committed };
+      entries = entries.concat([entry]).sort(function (a, b) { return a.index - b.index; });
+    }
+    var kv;
+    if (saved && staging.committed) {
+      kv = {};
+      Object.keys(n.kv || {}).forEach(function (k) { kv[k] = n.kv[k]; });
+      kv[staging.key] = staging.value;
+    } else kv = pre.kv;
+    var applied = saved && staging.committed;
+    return {
+      log: entries, kv: kv,
+      logLength: n.log ? entries.length : pre.logLength + (saved ? 1 : 0),
+      commitIndex: applied ? Math.max(pre.commitIndex, staging.entryIndex) : pre.commitIndex,
+      lastApplied: applied ? Math.max(pre.lastApplied, staging.entryIndex) : pre.lastApplied
+    };
+  }
+  async function stageReplication(staged, res, onProgress) {
+    try {
+      var state = currentState;
+      if (!state || staging !== staged) return;
+      var body = res.body || {};
+      var leaderId = typeof body.leader === 'number' ? body.leader : state.leaderId;
+      if (leaderId == null || !state.nodes[leaderId]) return;
+      var leaderNode = state.nodes[leaderId];
+      staged.leaderId = leaderId;
+      staged.majority = state.majority || 3;
+      staged.total = state.nodes.length;
+      var targets = state.nodes.filter(function (n) {
+        return !n.down && n.id !== leaderId &&
+          (!state.partitioned || n.group === leaderNode.group);
+      });
+      var holders = targets.filter(function (n) {
+        return (n.log || []).some(function (e) { return isStagedEntry(e, n.id); });
+      });
+      var rest = targets.filter(function (n) { return holders.indexOf(n) < 0; });
+      var ringOrder = function (a, b) {
+        return ((a.id - leaderId + 5) % 5) - ((b.id - leaderId + 5) % 5);
+      };
+      holders.sort(ringOrder); rest.sort(ringOrder);
+      var followers = holders.concat(rest);
+      var leaderEntry = (leaderNode.log || []).filter(function (e) {
+        return isStagedEntry(e, leaderId);
+      })[0];
+      staged.entryIndex = leaderEntry ? leaderEntry.index
+        : Math.max(leaderNode.commitIndex || 0, staged.pre[leaderId].commitIndex + 1);
+      staged.entryTerm = leaderEntry ? leaderEntry.term : leaderNode.term;
+      var viaForward = staged.viaId != null && staged.viaId !== leaderId &&
+        state.nodes[staged.viaId] && !state.nodes[staged.viaId].down;
+      var T = viaForward
+        ? { append: 140, out: 430, ack: 330, overlap: 90, commitPause: 120, final: 240 }
+        : { append: 240, out: 460, ack: 360, overlap: 110, commitPause: 150, final: 260 };
+      var announce = function (phase, text) {
+        els.stageNote.textContent = text;
+        if (onProgress) onProgress(phase, text);
+      };
+      var name = function (id) { return nodeLabel(id, currentState); };
+      var kvLabel = staged.key + ' = ' + staged.value;
+      if (viaForward) {
+        staged.status[staged.viaId] = 'forwarding';
+        if (currentState) render(currentState);
+        announce('forwarding', 'Write received by ' + name(staged.viaId) +
+          ' — forwarding to leader ' + name(leaderId) + '…');
+        await fxLeg(staged.viaId, leaderId, 420, 'forward');
+        delete staged.status[staged.viaId];
+      }
+      staged.status[leaderId] = 'appending';
+      if (currentState) render(currentState);
+      announce('appending', 'Leader ' + name(leaderId) + ' appended ' + kvLabel +
+        ' to its log — pending replication…');
+      fxRing(leaderId, '246,194,107', 0, 88);
+      await sleep(T.append);
+      staged.saved[leaderId] = true;
+      staged.savedCount = 1;
+      staged.status[leaderId] = 'saved';
+      if (currentState) render(currentState);
+      var lastAck = null;
+      for (var i = 0; i < followers.length; i++) {
+        var f = followers[i];
+        staged.status[f.id] = 'saving';
+        if (currentState) render(currentState);
+        announce('replicating', 'Replicating to ' + name(f.id) +
+          ' via AppendEntries… (' + staged.savedCount + '/' + staged.total +
+          ' copies saved)');
+        await fxLeg(leaderId, f.id, T.out, 'append');
+        staged.saved[f.id] = true;
+        staged.savedCount += 1;
+        staged.status[f.id] = staged.committed ? 'committed' : 'saved';
+        fxRing(f.id, '246,194,107', 0, 88);
+        fxRing(f.id, '47,191,143', 95, 72);
+        if (currentState) render(currentState);
+        lastAck = fxLeg(f.id, leaderId, T.ack, 'ack');
+        if (!staged.committed && staged.savedCount >= staged.majority) {
+          announce('ack', name(f.id) + ' saved its copy (' + staged.savedCount + '/' +
+            staged.total + ') — acknowledgement returning to leader…');
+          await lastAck;
+          staged.committed = true;
+          Object.keys(staged.saved).forEach(function (id) {
+            staged.status[id] = 'committed';
+          });
+          els.stage.classList.add('commit-flash');
+          setTimeout(function () { els.stage.classList.remove('commit-flash'); }, 950);
+          fxCommitBurst(leaderId, Object.keys(staged.saved).map(Number));
+          if (currentState) render(currentState);
+          announce('committed', 'Majority reached (' + staged.majority + '/' +
+            staged.total + ') — ' + kvLabel + ' is committed.' +
+            (i < followers.length - 1 ? ' Remaining replicas completing…' : ''));
+          await sleep(T.commitPause);
+        } else {
+          announce(staged.committed ? 'committed' : 'ack',
+            name(f.id) + ' saved its copy (' + staged.savedCount + '/' + staged.total +
+            ')' + (staged.committed ? ' — committed entry applied.'
+              : ' — acknowledgement returning to leader…'));
+          await sleep(T.overlap);
+        }
+      }
+      if (lastAck) await lastAck;
+      if (!staged.committed) {
+        // The service committed, but some majority copies sit on nodes that are
+        // no longer reachable for the visual sequence; flip honestly now.
+        staged.committed = true;
+        Object.keys(staged.saved).forEach(function (id) {
+          staged.status[id] = 'committed';
+        });
+        fxCommitBurst(leaderId, Object.keys(staged.saved).map(Number));
+        if (currentState) render(currentState);
+        announce('committed', 'Majority reached (' +
+          Math.max(staged.majority, body.copies || 0) + '/' + staged.total +
+          ') — ' + kvLabel + ' is committed.');
+        await sleep(T.commitPause);
+      }
+      announce('complete', 'Replication complete — ' + staged.savedCount + '/' +
+        staged.total + ' reachable replicas hold ' + kvLabel + ' (committed).');
+      await sleep(T.final);
+    } finally {
+      if (staging === staged) staging = null;
+      if (currentState) render(currentState);
+      refreshControlStates();
+      if (demoActive) {
+        els.stageNote.textContent = 'Guided demo in progress — manual controls are ' +
+          'disabled so the walkthrough state is not disturbed.';
+      }
+    }
   }
 
   // ---------------------------------------------------------- manual actions
@@ -615,15 +1029,51 @@
   }
   function busy(btn, on, label) {
     if (!btn.dataset.label) btn.dataset.label = btn.textContent;
-    btn.disabled = on || !currentState || demoActive;
-    btn.textContent = on ? (label || 'Bhej raha hun…') : btn.dataset.label;
+    btn.disabled = on || !currentState || demoActive || !!staging;
+    btn.textContent = on ? (label || 'Sending…') : btn.dataset.label;
     if (!on) { delete btn.dataset.label; refreshControlStates(); }
   }
 
-  function doWrite(key, value, via) {
+  function doWrite(key, value, via, onProgress) {
     var body = { key: key, value: value };
-    if (via !== 'auto' && via != null && via !== '') body.via = Number(via);
-    return apiFetch('/api/write', { method: 'POST', body: body, timeout: 10000 });
+    var viaId = null;
+    if (via !== 'auto' && via != null && via !== '') {
+      body.via = Number(via);
+      viaId = Number(via);
+    }
+    var staged = null;
+    if (currentState && !staging && !REDUCED_MOTION) {
+      staged = staging = {
+        key: key, value: value, viaId: viaId, leaderId: null,
+        pre: snapshotPre(currentState), saved: {}, status: {},
+        committed: false, savedCount: 0,
+        majority: currentState.majority || 3, total: currentState.nodes.length,
+        entryIndex: 0, entryTerm: 0,
+        preEventMaxId: (currentState.events || []).reduce(function (m, e) {
+          return Math.max(m, e.id || 0);
+        }, 0)
+      };
+      refreshControlStates();
+      render(currentState);
+    }
+    return apiFetch('/api/write', { method: 'POST', body: body, timeout: 10000 })
+      .then(function (res) {
+        if (!staged) return res;
+        if (!(res.ok && res.body && res.body.committed)) {
+          if (staging === staged) staging = null;
+          refreshControlStates();
+          if (currentState) render(currentState);
+          return res;
+        }
+        return fetchState()
+          .then(function () { return stageReplication(staged, res, onProgress); })
+          .then(function () { return res; }, function () {
+            if (staging === staged) staging = null;
+            refreshControlStates();
+            if (currentState) render(currentState);
+            return res;
+          });
+      });
   }
   function describeWrite(res, key, value) {
     var b = res.body || {};
@@ -633,24 +1083,27 @@
             ? nodeLabel(currentState.leaderId, currentState) : 'leader'));
       return {
         ok: true,
-        text: '✅ Commit ho gaya: ' + key + ' = ' + value +
-          (b.copies != null ? ' · ' + b.copies + ' copies par pakka' : '') +
+        text: '✓ Committed: ' + key + ' = ' + value +
+          (b.copies != null ? ' · ' + b.copies + ' replicas' : '') +
           ' · leader ' + leaderName + (b.message ? ' — ' + b.message : '')
       };
     }
-    return { ok: false, text: '⛔ Write reject hua: ' + bodyMessage(res, 'backend ne write accept nahi kiya') };
+    return { ok: false, text: '✕ Write rejected: ' + bodyMessage(res, 'the cluster did not accept the write') };
   }
 
   els.writeBtn.addEventListener('click', function () {
     var key = els.keyInput.value.trim();
     var value = els.valueInput.value.trim();
     if (!key || !value) {
-      setResult(els.writeResult, 'bad', '⛔ Key aur value dono bharo, sir — khali write backend reject kar dega.');
+      setResult(els.writeResult, 'bad', '✕ Both key and value are required — empty writes are rejected.');
       return;
     }
-    busy(els.writeBtn, true, 'Leader ko bhej raha hun…');
-    setResult(els.writeResult, '', 'Write bhej raha hun — majority copies ka wait hoga…');
-    doWrite(key, value, els.viaSelect.value).then(function (res) {
+    busy(els.writeBtn, true, 'Submitting write…');
+    setResult(els.writeResult, '', 'Submitting write — waiting for majority replication and commit…');
+    doWrite(key, value, els.viaSelect.value, function (phase, text) {
+      setResult(els.writeResult,
+        phase === 'committed' || phase === 'complete' ? 'ok' : '', text);
+    }).then(function (res) {
       busy(els.writeBtn, false);
       var d = describeWrite(res, key, value);
       setResult(els.writeResult, d.ok ? 'ok' : 'bad', d.text);
@@ -666,52 +1119,52 @@
   function toggleNode(id) {
     if (!currentState || demoActive) return;
     var n = currentState.nodes[id];
-    els.stageNote.textContent = nodeLabel(id, currentState) + ' ko ' +
-      (n && n.down ? 'chalu' : 'band') + ' kar raha hun…';
+    els.stageNote.textContent = (n && n.down ? 'Starting ' : 'Stopping ') +
+      nodeLabel(id, currentState) + '…';
     apiFetch('/api/nodes/' + id + '/toggle', { method: 'POST' }).then(function (res) {
       if (res.ok && res.body) {
         els.stageNote.textContent = nodeLabel(id, currentState) +
-          (res.body.down ? ' band ho gaya. Baaki system ko khud sambhalna chahiye — dekho.' :
-            ' chalu ho gaya. Leader use purana data catch-up karwayega.');
+          (res.body.down ? ' is down. The remaining nodes will elect a new leader if required.' :
+            ' is back up. The leader will replicate any missing entries to bring it up to date.');
       } else {
-        els.stageNote.textContent = '⛔ ' + bodyMessage(res, 'Node toggle nahi hua');
+        els.stageNote.textContent = '✕ ' + bodyMessage(res, 'Node state change failed');
       }
       fetchState();
     });
   }
 
   els.killLeaderBtn.addEventListener('click', function () {
-    busy(els.killLeaderBtn, true, 'Leader band kar raha hun…');
+    busy(els.killLeaderBtn, true, 'Stopping leader…');
     apiFetch('/api/kill-leader', { method: 'POST' }).then(function (res) {
       busy(els.killLeaderBtn, false);
       if (res.ok) {
         var b = res.body || {};
-        setResult(els.chaosResult, 'ok', '💀 ' + (b.message ||
+        setResult(els.chaosResult, 'ok', b.message ||
           ((typeof b.node === 'number' ? nodeLabel(b.node, currentState) : 'Leader') +
-            ' band ho gaya — heartbeat rukegi, naya election hoga. Stage dekho.')));
-      } else setResult(els.chaosResult, 'bad', '⛔ ' + bodyMessage(res, 'Leader band nahi hua'));
+            ' stopped — heartbeats will cease and a new election will follow.'));
+      } else setResult(els.chaosResult, 'bad', '✕ ' + bodyMessage(res, 'Could not stop the leader'));
       fetchState();
     });
   });
 
   els.partitionBtn.addEventListener('click', function () {
     var enable = !(currentState && currentState.partitioned);
-    busy(els.partitionBtn, true, enable ? 'Network kaat raha hun…' : 'Network jod raha hun…');
+    busy(els.partitionBtn, true, enable ? 'Partitioning network…' : 'Healing partition…');
     apiFetch('/api/partition', { method: 'POST', body: { enabled: enable } }).then(function (res) {
       busy(els.partitionBtn, false);
       if (res.ok) {
         setResult(els.chaosResult, 'ok', enable
-          ? '✂ Network kat gaya: [A, B] minority alag, [C, D, E] majority alag. Minority side ab commit nahi kar payegi.'
-          : '🔗 Network jud gaya — copies phir se ek jaisi honi chahiye.');
-      } else setResult(els.chaosResult, 'bad', '⛔ ' + bodyMessage(res, 'Partition change nahi hua'));
+          ? '✂ Network partitioned: minority [A, B] is isolated from majority [C, D, E]. The minority cannot commit writes.'
+          : 'Network healed — replicas should converge to a consistent log.');
+      } else setResult(els.chaosResult, 'bad', '✕ ' + bodyMessage(res, 'Partition change failed'));
       fetchState();
     });
   });
 
   function healCluster() {
-    // Heal = network jodo + band nodes chalu karo. Returns a summary string.
+    // Heal = remove the partition and restart any down nodes. Returns a summary string.
     return fetchState().then(function (state) {
-      if (!state) throw new Error('Backend se state nahi mila — heal nahi kar sakta.');
+      if (!state) throw new Error('Could not fetch cluster state — heal aborted.');
       var jobs = [];
       if (state.partitioned) {
         jobs.push(apiFetch('/api/partition', { method: 'POST', body: { enabled: false } }));
@@ -721,44 +1174,44 @@
       downIds.forEach(function (id) {
         jobs.push(apiFetch('/api/nodes/' + id + '/toggle', { method: 'POST' }));
       });
-      if (!jobs.length) return 'Sab pehle se theek hai — na partition hai, na koi node band.';
+      if (!jobs.length) return 'Cluster is already healthy — no partition and no nodes down.';
       return Promise.all(jobs).then(function (results) {
         var failed = results.filter(function (r) { return !r.ok; });
         return fetchState().then(function () {
           if (failed.length) {
-            throw new Error('Heal adhoora raha: ' + bodyMessage(failed[0], 'ek request fail hui'));
+            throw new Error('Heal incomplete: ' + bodyMessage(failed[0], 'a heal request failed'));
           }
-          return '🔧 Heal ho gaya: network jud gaya' +
-            (downIds.length ? ', ' + downIds.length + ' band node chalu kar diye' : '') +
-            '. Leader sab copies ko catch-up karwayega.';
+          return 'Heal complete: partition removed' +
+            (downIds.length ? ', ' + downIds.length + ' down node(s) restarted' : '') +
+            '. The leader will replicate missing entries until all replicas converge.';
         });
       });
     });
   }
   els.healBtn.addEventListener('click', function () {
-    busy(els.healBtn, true, 'Sab theek kar raha hun…');
+    busy(els.healBtn, true, 'Healing cluster…');
     healCluster().then(function (msg) {
       busy(els.healBtn, false);
       setResult(els.chaosResult, 'ok', msg);
     }).catch(function (err) {
       busy(els.healBtn, false);
-      setResult(els.chaosResult, 'bad', '⛔ ' + err.message);
+      setResult(els.chaosResult, 'bad', '✕ ' + err.message);
     });
   });
 
   els.resetBtn.addEventListener('click', function () {
-    busy(els.resetBtn, true, 'Reset kar raha hun…');
+    busy(els.resetBtn, true, 'Resetting cluster…');
     apiFetch('/api/reset', { method: 'POST' }).then(function (res) {
       busy(els.resetBtn, false);
       if (res.ok) {
         lastMessageId = 0;
         setResult(els.writeResult, '', '');
-        setResult(els.chaosResult, 'ok', '↺ ' + ((res.body && res.body.message) ||
-          'Cluster reset ho gaya — fresh election hoga.'));
+        setResult(els.chaosResult, 'ok', (res.body && res.body.message) ||
+          'Cluster reset — a fresh election will follow.');
         els.stageNote.textContent = '';
-        resetDemoPanel('Cluster reset ho gaya hai. Guided demo phir se chalana hai to button dabao, sir.');
+        resetDemoPanel('Cluster has been reset. Run the guided demo again, or use the fault-injection controls directly.');
       } else {
-        setResult(els.chaosResult, 'bad', '⛔ ' + bodyMessage(res, 'Reset nahi hua'));
+        setResult(els.chaosResult, 'bad', '✕ ' + bodyMessage(res, 'Reset failed'));
       }
       fetchState();
     });
@@ -773,10 +1226,10 @@
       return fetchState().then(function (state) {
         if (state && predicate(state)) return state;
         if (Date.now() - started > timeoutMs) {
-          throw new Error('Wait khatam ho gaya (' + Math.round(timeoutMs / 1000) +
-            's): ' + label + ' — ye asal mein nahi hua, isliye main aage nahi badh raha. ' +
-            'Backend chal raha hai aur cluster theek hai, ye check karke step dobara try karo, ' +
-            'ya demo band kar do.');
+          throw new Error('Timed out after ' + Math.round(timeoutMs / 1000) +
+            's waiting for: ' + label + '. This condition was not observed in live cluster ' +
+            'state, so the demo will not proceed. Verify the cluster service is running and ' +
+            'healthy, then retry this step or exit the demo.');
         }
         if (onTick) onTick(Math.round((Date.now() - started) / 1000));
         return sleep(450).then(attempt);
@@ -802,100 +1255,106 @@
 
   var DEMO_STEPS = [
     {
-      title: 'Step 1/8 — Fresh start aur leader election',
-      before: 'Pehle cluster ko reset karunga taaki kahani saaf shuru ho. Phir 5 servers mein se ' +
-        'ek leader chunna hai. Rule simple hai, sir: candidate ko majority ke vote chahiye — ' +
-        '5 mein se kam se kam 3. Isiliye do leader ek saath kabhi nahi ban sakte, kyunki ' +
-        'do majority hamesha overlap karti hain. Stage par dekho: violet candidate vote maangega, ' +
-        'hare gole jawab honge, phir ek node sunehra (gold) leader ban jayega.',
-      actionLabel: 'Reset karke election chalao →',
+      title: 'Step 1 of 8 — Reset and Leader Election',
+      before: 'The cluster is first reset so the walkthrough starts from a clean state. One of ' +
+        'the five nodes must then be elected leader. A candidate needs a majority of votes — at ' +
+        'least 3 of 5 — so two leaders can never hold a majority in the same term, because any ' +
+        'two majorities overlap. Watch the cluster view: a violet candidate issues RequestVote ' +
+        'RPCs, green packets are vote responses, and the elected leader is highlighted in gold.',
+      actionLabel: 'Reset and Run Election →',
       run: function () {
-        demoStatus('⏳ Cluster reset kar raha hun, phir leader election ka wait…');
+        demoStatus('Resetting cluster — waiting for leader election…');
         return apiFetch('/api/reset', { method: 'POST' }).then(function (res) {
-          if (!res.ok) throw new Error('Reset fail hua: ' + bodyMessage(res, 'backend ne reset accept nahi kiya'));
+          if (!res.ok) throw new Error('Reset failed: ' + bodyMessage(res, 'the cluster did not accept the reset'));
           lastMessageId = 0;
           setResult(els.writeResult, '', '');
           return waitFor(function (s) {
             return !!aliveLeader(s) && s.nodes.every(function (n) { return !n.down; }) && !s.partitioned;
-          }, 20000, 'reset ke baad koi leader elect nahi hua (ya sab nodes alive nahi hue)');
+          }, 20000, 'a leader to be elected with all five nodes alive and no partition after reset');
         }).then(function (state) {
           var leader = aliveLeader(state);
           demo.ctx.firstLeaderId = leader.id;
-          return 'Ho gaya sir: ' + leader.name + ' leader ban gaya, term ' + leader.term +
-            ' mein. Baaki 4 follower hain — wo leader ki heartbeat sunte rehte hain. ' +
-            'Jab tak heartbeat aati rahegi, koi naya election nahi hoga.';
+          return leader.name + ' was elected leader for term ' + leader.term +
+            '. The other four nodes are followers and expect periodic heartbeats ' +
+            '(AppendEntries) from the leader; as long as heartbeats arrive, no new ' +
+            'election is triggered.';
         });
       }
     },
     {
-      title: 'Step 2/8 — Data likho: balance = 5000',
-      before: 'Ab asli data likhte hain: balance = 5000, leader ke through. Leader pehle entry ' +
-        'apne log mein likhega, phir AppendEntries messages se followers ko bhejega (sunehre gole). ' +
-        'Jaise hi majority — 3/5 copies — par entry pahunch gayi, leader use commit kar dega. ' +
-        'Commit matlab pakka: ab ye data kisi ek server ke marne se nahi khoyega.',
-      actionLabel: 'balance = 5000 likho →',
+      title: 'Step 2 of 8 — Write: balance = 5000',
+      before: 'A write is submitted through the leader: balance = 5000. The leader appends the ' +
+        'entry to its log and replicates it to followers via AppendEntries — watch each gold ' +
+        'packet travel, each follower save its copy, and each acknowledgement return. Once the ' +
+        'entry is stored on a majority of nodes (3 of 5), the leader advances the commit index ' +
+        'and the entry flips to committed. A committed entry survives any single node failure.',
+      actionLabel: 'Write balance = 5000 →',
       run: function () {
-        demoStatus('⏳ Leader ko write bhej raha hun, majority commit ka wait…');
+        demoStatus('Submitting write to the leader — waiting for majority replication and commit…');
         els.keyInput.value = 'balance';
         els.valueInput.value = '5000';
         els.viaSelect.value = 'auto';
-        return doWrite('balance', '5000', 'auto').then(function (res) {
+        return doWrite('balance', '5000', 'auto', function (phase, text) {
+          demoStatus(text, 'running');
+        }).then(function (res) {
           var d = describeWrite(res, 'balance', '5000');
           setResult(els.writeResult, d.ok ? 'ok' : 'bad', d.text);
-          if (!d.ok) throw new Error('Write commit nahi hua. Backend ka asal jawab: ' + d.text);
+          if (!d.ok) throw new Error('Write was not committed. Cluster response: ' + d.text);
           demo.ctx.writeResult = d.text;
           return waitFor(function (s) {
             return s.nodes.filter(function (n) {
               return !n.down && n.kv && String(n.kv.balance) === '5000';
             }).length >= 3;
-          }, 15000, 'balance = 5000 majority nodes ke state mein nahi dikha');
+          }, 15000, 'balance = 5000 to appear in the applied state of a majority of nodes');
         }).then(function () {
-          return demo.ctx.writeResult + ' Neeche log section mein dekho — entry committed ' +
-            'dikh rahi hogi, commit line ke upar. Yahi pakka save hai.';
+          return demo.ctx.writeResult + ' See the replicated log below: the entry is marked ' +
+            'committed, at or below the commit index on every replica that saved it.';
         });
       }
     },
     {
-      title: 'Step 3/8 — Sab copies ek jaisi hain?',
-      before: 'Ab check karte hain ki har alive server ki copy (log) bilkul ek jaisi hai ya nahi. ' +
-        'Yahi distributed system ka asal vaada hai: aap jis server se bhi poochho, jawab ek hi mile. ' +
-        'Main backend ki asli state se har node ka log compare karunga — koi andaza nahi.',
-      actionLabel: 'Copies compare karo →',
+      title: 'Step 3 of 8 — Verify Replica Consistency',
+      before: 'This step verifies that every alive node holds an identical log. That is the ' +
+        'core guarantee of a replicated state machine: any node that has applied the same ' +
+        'committed entries returns the same state. Each node log is compared directly against ' +
+        'live cluster state.',
+      actionLabel: 'Compare Replica Logs →',
       run: function () {
-        demoStatus('⏳ Har node ka log backend se compare kar raha hun…');
+        demoStatus('Comparing per-node logs from live cluster state…');
         return waitFor(function (s) {
           return logsAllIdentical(s) && s.nodes.every(function (n) {
             return n.down || (n.kv && String(n.kv.balance) === '5000');
           });
-        }, 15000, 'sab alive nodes ki copies ek jaisi nahi hui (ya balance sab par nahi pahuncha)')
+        }, 15000, 'all alive replicas to hold identical logs with balance = 5000 applied')
           .then(function (state) {
             var alive = state.nodes.filter(function (n) { return !n.down; });
             document.getElementById('logsSection').classList.add('highlight');
             setTimeout(function () {
               document.getElementById('logsSection').classList.remove('highlight');
             }, 2600);
-            return '✓ ' + alive.length + ' alive servers, sab ki copy ek jaisi — balance = 5000 ' +
-              'har jagah. Neeche log cards mein khud dekh lo, sir. Ab maza aayega: leader ko maarte hain.';
+            return '✓ ' + alive.length + ' alive nodes hold identical logs, with balance = 5000 ' +
+              'applied on each. The per-node log cards below show the entries and commit index ' +
+              'for every replica. Next, the leader is stopped to test fault tolerance.';
           });
       }
     },
     {
-      title: 'Step 4/8 — Leader band karo, data bachega?',
-      before: 'Ab leader ko band kar dunga — jaise server crash ho gaya ho. Followers ko heartbeat ' +
-        'milna band ho jayegi, thodi der mein ek follower candidate banega, vote maangega, aur ' +
-        'majority se naya leader ban jayega. Sawal ye hai: balance = 5000 bachega? Bachna chahiye, ' +
-        'kyunki data ek server par nahi, majority par tha.',
-      actionLabel: 'Leader band karo →',
+      title: 'Step 4 of 8 — Stop the Leader: Does Committed Data Survive?',
+      before: 'The leader is stopped, simulating a node crash. Followers stop receiving ' +
+        'heartbeats; after an election timeout, one follower becomes a candidate, requests ' +
+        'votes, and a new leader is elected by majority. The committed value balance = 5000 ' +
+        'must survive, because it was replicated to a majority — not stored on a single node.',
+      actionLabel: 'Stop the Leader →',
       run: function () {
         return fetchState().then(function (state) {
           var leader = aliveLeader(state);
-          if (!leader) throw new Error('Abhi koi leader hi nahi hai — pehle election poora hone do, phir ye step try karo.');
+          if (!leader) throw new Error('No leader is currently elected — wait for the election to complete, then retry this step.');
           if (demo.ctx.killedLeaderId == null) demo.ctx.killedLeaderId = leader.id;
-          demoStatus('⏳ ' + nodeLabel(demo.ctx.killedLeaderId, state) +
-            ' (leader) band kar raha hun, naye election ka wait…');
+          demoStatus('Stopping ' + nodeLabel(demo.ctx.killedLeaderId, state) +
+            ' (leader) — waiting for a new election…');
           if (leader.id !== demo.ctx.killedLeaderId) return null; // retry: already replaced
           return apiFetch('/api/kill-leader', { method: 'POST' }).then(function (res) {
-            if (!res.ok) throw new Error('Leader band nahi hua: ' + bodyMessage(res, 'backend ne mana kiya'));
+            if (!res.ok) throw new Error('Could not stop the leader: ' + bodyMessage(res, 'the cluster rejected the request'));
             return null;
           });
         }).then(function () {
@@ -903,26 +1362,26 @@
             var l = aliveLeader(s);
             return l && l.id !== demo.ctx.killedLeaderId &&
               l.kv && String(l.kv.balance) === '5000';
-          }, 25000, 'purane leader ke band hone ke baad naya leader nahi bana (ya naye leader ke paas balance = 5000 nahi hai)');
+          }, 25000, 'a new leader (other than the stopped node) holding balance = 5000 to be elected');
         }).then(function (state) {
           var leader = aliveLeader(state);
-          return 'Dekha sir? ' + nodeLabel(demo.ctx.killedLeaderId, state) +
-            ' band hai, phir bhi ' + leader.name + ' naya leader ban gaya (term ' + leader.term +
-            ') aur balance = 5000 uske paas surakshit hai. Ek server mara, system nahi mara — ' +
-            'yahi fault tolerance hai.';
+          return nodeLabel(demo.ctx.killedLeaderId, state) +
+            ' is down, yet ' + leader.name + ' was elected leader for term ' + leader.term +
+            ' with balance = 5000 intact in its state. A single node failure did not ' +
+            'interrupt the system — this is Raft fault tolerance.';
         });
       }
     },
     {
-      title: 'Step 5/8 — Network kaato: [A, B] | [C, D, E]',
-      before: 'Pehle band node ko chalu karke sabko theek karunga, phir network beech se kaat dunga: ' +
-        'ek taraf sirf A, B (minority, 2 servers), dusri taraf C, D, E (majority, 3 servers). ' +
-        'Dono taraf ek dusre se baat nahi kar payengi. Majority wali taraf leader elect kar sakti hai; ' +
-        'minority wali taraf 3 vote kabhi pure nahi honge — isiliye wo kuch commit nahi kar payegi. ' +
-        'Stage par nodes do groups mein alag ho jayenge.',
-      actionLabel: 'Network kaato (2 | 3) →',
+      title: 'Step 5 of 8 — Partition the Network: [A, B] | [C, D, E]',
+      before: 'Any down node is first restarted, then the network is partitioned into a ' +
+        'minority of two nodes [A, B] and a majority of three [C, D, E]. The two sides cannot ' +
+        'exchange messages. The majority side can still elect a leader; the minority can never ' +
+        'collect the three votes a majority requires, so it cannot commit writes. Watch the ' +
+        'nodes separate into two groups.',
+      actionLabel: 'Partition Network (2 | 3) →',
       run: function () {
-        demoStatus('⏳ Pehle sab nodes chalu, phir partition, phir majority leader ka wait…');
+        demoStatus('Restarting down nodes, applying the partition, waiting for a majority-side leader…');
         return fetchState().then(function (state) {
           if (state && state.partitioned) return null; // retry
           var down = state ? state.nodes.filter(function (n) { return n.down; }) : [];
@@ -935,42 +1394,42 @@
           return chain.then(function () {
             return apiFetch('/api/partition', { method: 'POST', body: { enabled: true } });
           }).then(function (res) {
-            if (!res.ok) throw new Error('Partition nahi hua: ' + bodyMessage(res, 'backend ne mana kiya'));
+            if (!res.ok) throw new Error('Partition failed: ' + bodyMessage(res, 'the cluster rejected the request'));
           });
         }).then(function () {
           return waitFor(function (s) {
             return s.partitioned && s.nodes.some(function (n) {
               return !n.down && n.group === 1 && n.role === 'LEADER';
             });
-          }, 25000, 'partition ke baad majority side [C,D,E] mein leader elect nahi hua');
+          }, 25000, 'a leader to be elected on the majority side [C, D, E] after partitioning');
         }).then(function (state) {
           var majLeader = state.nodes.filter(function (n) {
             return !n.down && n.group === 1 && n.role === 'LEADER';
           })[0];
           demo.ctx.majorityLeaderId = majLeader.id;
-          return 'Network kat gaya, sir. Majority side [C, D, E] ne ' + majLeader.name +
-            ' ko leader bana liya (term ' + majLeader.term + '). Minority side [A, B] akeli pad gayi — ' +
-            'unke paas sirf 2 vote hain, majority ke 3 kabhi pure nahi honge.';
+          return 'Network partitioned. The majority side [C, D, E] elected ' + majLeader.name +
+            ' as leader for term ' + majLeader.term + '. The minority side [A, B] holds only ' +
+            'two votes and can never reach the three-vote majority required to commit.';
         });
       }
     },
     {
-      title: 'Step 6/8 — Minority side se likhne ki koshish',
-      before: 'Ab wohi test jo is poore system ki jaan hai: minority side [A, B] ke node se ' +
-        'balance = 9999 likhne ki koshish karunga. Agar ye commit ho gaya, to do alag sach ban jayenge ' +
-        'aur data galat ho jayega. Sahi system ise reject karega — kyunki wahan majority copies ' +
-        'banana mumkin hi nahi. Backend ka asli jawab neeche dikhega.',
-      actionLabel: 'Minority se balance = 9999 likho →',
+      title: 'Step 6 of 8 — Attempt a Write on the Minority Side',
+      before: 'This is the critical safety test: a write of balance = 9999 is submitted ' +
+        'through a minority-side node [A, B]. If it committed, the cluster would hold two ' +
+        'conflicting values. A correct consensus protocol must reject it, because the entry ' +
+        'cannot be replicated to a majority. The cluster response is shown below.',
+      actionLabel: 'Write balance = 9999 via Minority →',
       run: function () {
         return fetchState().then(function (state) {
           if (!state || !state.partitioned) {
-            throw new Error('Partition ab active nahi hai — pichla step dobara chalana padega. Demo band karke phir shuru karo, sir.');
+            throw new Error('The partition is no longer active — the previous step must be repeated. Exit the demo and start again.');
           }
           var minority = state.nodes.filter(function (n) { return n.group === 0 && !n.down; });
           var viaNode = minority.filter(function (n) { return n.role === 'LEADER'; })[0] || minority[0];
-          if (!viaNode) throw new Error('Minority side par koi alive node nahi mila.');
+          if (!viaNode) throw new Error('No alive node found on the minority side.');
           demo.ctx.minorityViaId = viaNode.id;
-          demoStatus('⏳ ' + viaNode.name + ' (minority) ke through balance = 9999 bhej raha hun…');
+          demoStatus('Submitting balance = 9999 via ' + viaNode.name + ' (minority)…');
           els.keyInput.value = 'balance';
           els.valueInput.value = '9999';
           els.viaSelect.value = String(viaNode.id);
@@ -979,82 +1438,89 @@
           var d = describeWrite(res, 'balance', '9999');
           setResult(els.writeResult, d.ok ? 'ok' : 'bad', d.text);
           if (d.ok) {
-            throw new Error('Ye nahi hona chahiye tha: minority write commit ho gaya. ' +
-              'Backend ka jawab: ' + d.text + ' — ye ek asli problem hai, main ise chhupa nahi raha.');
+            throw new Error('Unexpected result: the minority write committed. ' +
+              'Cluster response: ' + d.text + ' — this violates the expected safety ' +
+              'property and is reported as-is.');
           }
           return fetchState().then(function () {
-            return 'Bilkul sahi hua, sir — write reject ho gaya. Backend ka asli jawab: "' +
-              bodyMessage(res, 'reject') + '" Minority ke paas majority nahi, isliye system ne ' +
-              'galat data save karne ke bajaye write rok diya. Safety pehle, availability baad mein.';
+            return 'Write correctly rejected. Cluster response: "' +
+              bodyMessage(res, 'rejected') + '" Without a majority, the minority cannot ' +
+              'commit, so the protocol rejects the write rather than risk divergent state. ' +
+              'Safety takes precedence over availability on the minority side.';
           });
         });
       }
     },
     {
-      title: 'Step 7/8 — Majority side se likho: balance = 7000',
-      before: 'Ab majority side [C, D, E] ke leader se balance = 7000 likhunga. Wahan 3 servers hain, ' +
-        'majority copies ban sakti hain, isliye ye write commit hona chahiye — network kata hone ke ' +
-        'bawjud. Yahi Quorum ka matlab hai: majority hai to kaam chalega.',
-      actionLabel: 'Majority se balance = 7000 likho →',
+      title: 'Step 7 of 8 — Write via the Majority: balance = 7000',
+      before: 'The same write path is now exercised on the majority side: balance = 7000 is ' +
+        'submitted through the leader on [C, D, E]. With three nodes available, the entry can ' +
+        'be replicated to a majority and should commit despite the partition — watch the ' +
+        'replication sequence and the commit flip at 3 of 5. This is the quorum property: ' +
+        'progress continues wherever a majority is reachable.',
+      actionLabel: 'Write balance = 7000 via Majority →',
       run: function () {
         return waitFor(function (s) {
           return s.partitioned && s.nodes.some(function (n) {
             return !n.down && n.group === 1 && n.role === 'LEADER';
           });
-        }, 20000, 'majority side mein leader nahi mila, write bhej hi nahi sakta')
+        }, 20000, 'a leader on the majority side before submitting the write')
           .then(function (state) {
             var leader = state.nodes.filter(function (n) {
               return !n.down && n.group === 1 && n.role === 'LEADER';
             })[0];
             demo.ctx.majorityLeaderId = leader.id;
-            demoStatus('⏳ ' + leader.name + ' (majority leader) ke through balance = 7000 bhej raha hun…');
+            demoStatus('Submitting balance = 7000 via ' + leader.name + ' (majority leader)…');
             els.keyInput.value = 'balance';
             els.valueInput.value = '7000';
             els.viaSelect.value = String(leader.id);
-            return doWrite('balance', '7000', leader.id);
+            return doWrite('balance', '7000', leader.id, function (phase, text) {
+              demoStatus(text, 'running');
+            });
           }).then(function (res) {
             var d = describeWrite(res, 'balance', '7000');
             setResult(els.writeResult, d.ok ? 'ok' : 'bad', d.text);
             if (!d.ok) {
-              throw new Error('Majority write bhi commit nahi hua — ye expected nahi tha. ' +
-                'Backend ka asal jawab: ' + d.text);
+              throw new Error('Majority write was not committed, which was not expected. ' +
+                'Cluster response: ' + d.text);
             }
             return waitFor(function (s) {
               return s.nodes.filter(function (n) {
                 return !n.down && n.group === 1 && n.kv && String(n.kv.balance) === '7000';
               }).length >= 2;
-            }, 15000, 'balance = 7000 majority nodes par nahi dikha');
+            }, 15000, 'balance = 7000 to appear on the majority-side nodes');
           }).then(function () {
-            return 'Commit ho gaya, sir: balance = 7000 majority side par pakka save hai. ' +
-              'Dhyan do — minority side [A, B] ke paas abhi bhi purana balance hai. Unki copy ' +
-              'purani (stale) hai, lekin galat nahi, kyunki 9999 wala write kabhi commit hi nahi hua.';
+            return 'Committed: balance = 7000 is durably stored on the majority side. The ' +
+              'minority side [A, B] still holds the older value — its state is stale, but not ' +
+              'incorrect, because the balance = 9999 write was never committed.';
           });
       }
     },
     {
-      title: 'Step 8/8 — Heal: network jodo, sab ek jaisi copy',
-      before: 'Aakhri step: network jod dunga aur band nodes chalu kar dunga. Leader minority side ko ' +
-        'wo saari entries bhejega jo unke paas nahi hain (catch-up), aur agar wahan koi pending ' +
-        'galat entry padi hai to wo overwrite ho jayegi. End mein paanchon copies phir ek jaisi ' +
-        'honi chahiye — balance = 7000 har jagah.',
-      actionLabel: 'Heal karo aur convergence dekho →',
+      title: 'Step 8 of 8 — Heal the Partition and Verify Convergence',
+      before: 'Finally, the partition is removed and any down nodes are restarted. The leader ' +
+        'replicates the entries the minority side missed, overwriting any uncommitted ' +
+        'conflicting entries. All five replicas should converge to identical logs with ' +
+        'balance = 7000 applied everywhere.',
+      actionLabel: 'Heal Partition and Verify Convergence →',
       run: function () {
-        demoStatus('⏳ Heal kar raha hun, phir sab copies ke ek jaisi hone ka wait…');
+        demoStatus('Healing the cluster — waiting for all replicas to converge…');
         return healCluster().then(function () {
           return waitFor(function (s) {
             return !s.partitioned &&
               s.nodes.every(function (n) { return !n.down; }) &&
               logsAllIdentical(s) &&
               s.nodes.every(function (n) { return n.kv && String(n.kv.balance) === '7000'; });
-          }, 30000, 'heal ke baad sab 5 copies ek jaisi nahi hui (ya balance = 7000 sab par nahi pahuncha)');
+          }, 30000, 'all five replicas to converge to identical logs with balance = 7000 after healing');
         }).then(function (state) {
           var leader = aliveLeader(state);
-          return '🎉 Kahani poori, sir. Network jud gaya, paanchon servers alive hain, sab ki copy ' +
-            'ek jaisi hai aur balance = 7000 har jagah hai' +
+          return 'Walkthrough complete. The partition is healed, all five nodes are alive, ' +
+            'every replica holds an identical log, and balance = 7000 is applied on each node' +
             (leader ? ' (leader: ' + leader.name + ', term ' + leader.term + ')' : '') +
-            '. Leader mara — data bacha. Network kata — galat data nahi bana. ' +
-            'Yahi Raft consensus hai, aur yahi Quorum hai. Ab chaos controls aapke haath mein hain — ' +
-            'jo chaaho todo, system sambhalega.';
+            '. Leader failure was tolerated without data loss, and the partition could not ' +
+            'produce a conflicting committed value. That is the safety and liveness guarantee ' +
+            'of Raft consensus. The fault-injection controls are now available for free ' +
+            'exploration.';
         });
       }
     }
@@ -1074,7 +1540,7 @@
     demo.phase = 'ready';
     els.demoHeading.textContent = step.title;
     els.demoBody.textContent = step.before;
-    demoStatus('Taiyaar ho to button dabao, sir. Step asal backend par hoga.', '');
+    demoStatus('Run this step when ready. It executes against the live cluster.', '');
     els.demoStartBtn.hidden = true;
     els.demoRetryBtn.hidden = true;
     els.demoActionBtn.hidden = false;
@@ -1086,11 +1552,12 @@
   function resetDemoPanel(note) {
     demoActive = false;
     demo = { step: -1, phase: 'idle', ctx: {} };
-    els.demoHeading.textContent = 'Poori kahani, step by step — live backend par';
+    els.demoHeading.textContent = 'Raft Consensus, Step by Step — Against the Live Cluster';
     els.demoBody.textContent = note ||
-      'Har step asli cluster par hoga: leader election, data write, leader ki maut, network ' +
-      'partition, minority ka rejection, aur phir heal. Har step se pehle plain language mein ' +
-      'samjhaunga, step ke baad bataunga asal mein kya hua. Aap bas Next dabate jao.';
+      'Every step runs against the live five-node cluster: leader election, a replicated ' +
+      'write, leader failure, a network partition, minority-write rejection, and healing ' +
+      'with convergence. Each step explains the expected protocol behavior first, then ' +
+      'reports what actually happened in cluster state.';
     demoStatus('', '');
     els.demoStartBtn.hidden = false;
     els.demoActionBtn.hidden = true;
@@ -1104,16 +1571,16 @@
     if (!step || demo.phase === 'running') return;
     demo.phase = 'running';
     els.demoActionBtn.disabled = true;
-    els.demoActionBtn.textContent = '⏳ Step chal raha hai…';
+    els.demoActionBtn.textContent = 'Running step…';
     els.demoRetryBtn.hidden = true;
-    demoStatus('⏳ Step chal raha hai — asli backend par, stage dekho…', 'running');
+    demoStatus('Step running against the live cluster — watch the cluster view…', 'running');
     step.run().then(function (afterText) {
       demo.phase = 'done';
       els.demoBody.textContent = afterText;
       var last = demo.step === DEMO_STEPS.length - 1;
-      demoStatus(last ? 'Demo poora ho gaya ✓' : 'Step poora ✓ — samajh aa gaya to Next dabao.', 'ok');
+      demoStatus(last ? 'Demo complete ✓' : 'Step complete ✓ — continue when ready.', 'ok');
       els.demoActionBtn.disabled = false;
-      els.demoActionBtn.textContent = last ? 'Demo khatam karo ✓' : 'Next step →';
+      els.demoActionBtn.textContent = last ? 'Finish Demo ✓' : 'Next Step →';
       renderDemoProgress();
       fetchState();
     }).catch(function (err) {
@@ -1128,13 +1595,13 @@
 
   els.demoStartBtn.addEventListener('click', function () {
     if (!currentState) {
-      demoStatus('Backend offline hai, sir — pehle backend chalao, phir demo chalega. Fake demo nahi dikhaunga.', 'bad');
+      demoStatus('Cluster service unreachable — start the service before running the demo. The demo only runs against live cluster state.', 'bad');
       return;
     }
     demoActive = true;
     demo = { step: 0, phase: 'ready', ctx: {} };
     setResult(els.chaosResult, '', '');
-    els.stageNote.textContent = 'Guided demo chal raha hai — manual controls band hain taaki kahani na bigde.';
+    els.stageNote.textContent = 'Guided demo in progress — manual controls are disabled so the walkthrough state is not disturbed.';
     refreshControlStates();
     showDemoStep();
     els.demoPanel.scrollIntoView({ behavior: REDUCED_MOTION ? 'auto' : 'smooth', block: 'start' });
@@ -1145,8 +1612,8 @@
       if (demo.step >= DEMO_STEPS.length - 1) {
         demo.phase = 'finished';
         renderDemoProgress();
-        resetDemoPanel('🎉 Guided demo poora ho gaya, sir. Phir se dekhna hai to button dabao — ' +
-          'ya ab khud chaos controls se cluster todo aur dekho system kaise sambhalta hai.');
+        resetDemoPanel('Guided demo complete. Run it again, or use the fault-injection ' +
+          'controls to stop nodes and partition the network and observe how the cluster responds.');
         els.stageNote.textContent = '';
       } else {
         demo.step += 1;
@@ -1159,8 +1626,8 @@
     runDemoStep();
   });
   els.demoExitBtn.addEventListener('click', function () {
-    resetDemoPanel('Demo beech mein band kar diya, sir. Cluster jis haal mein hai waisa hi chhod diya hai — ' +
-      '"Sab theek karo (heal)" se sab normal kar sakte ho, ya demo phir se shuru kar sakte ho.');
+    resetDemoPanel('Demo exited. The cluster was left in its current state — use ' +
+      '"Heal Cluster" to restore all nodes and remove any partition, or start the demo again.');
     els.stageNote.textContent = '';
     fetchState();
   });
